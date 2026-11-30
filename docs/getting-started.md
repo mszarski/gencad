@@ -38,7 +38,7 @@ python infer.py --model results/vlm_grpo_self/model --images iso1.png iso2.png f
 python infer.py --model results/vlm_grpo_self/model --step input.step --best_of 9 --orient --out out/reconstructed
 
 # Engineering drawing -> two-stage local dimension reader + CAD builder in mm
-python infer.py --model results/vlm_draw3/model --reader_model Qwen/Qwen3-VL-2B-Instruct \
+python infer.py --model results/vlm_draw3/model --reader_model results/vlm_reader_v1/model \
     --drawing sheet.png --best_of 8 --out out/from_drawing
 ```
 
@@ -51,9 +51,9 @@ python scripts/predict_vllm.py --model results/vlm_grpo_self/model --rich data/r
 # score: DeepCAD with gt IoU, generated / real parts with own IoU
 python scripts/rich_iou.py --preds results/my_run/preds.pkl --out results/my_run/iou.json --rows results/my_run/rows.pkl
 
-# drawings -> programs in mm, scored at true size (optional --reader_model and --crop)
-python scripts/eval_drawings.py --model results/vlm_draw3/model --reader_model Qwen/Qwen3-VL-2B-Instruct \
-    --crop --drawings data/draw3_val --out results/my_run/draweval.json
+# drawings -> programs in mm, scored at true size (with dedicated 2B reader)
+python scripts/eval_drawings.py --model results/vlm_draw3/model --reader_model results/vlm_reader_v1/model \
+    --drawings data/draw3_val --out results/my_run/draweval.json
 ```
 
 Make a style-v4 drawing of any CadQuery program or STEP file (needs a `solidcraft-cli` build):

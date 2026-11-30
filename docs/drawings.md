@@ -40,14 +40,14 @@ a base VLM with intact OCR can supply `# read: ...` directly to the CAD writer.
   to read text**. On the same 559 sheets the base Qwen3-VL-2B reads 70 % of the printed dimensions, our render model
   2 %. Months of fine-tuning on renders (no text, nothing rewarding reading) erased it; read-out training (1000 steps),
   blending weights with the base model and swapping in the base vision encoder did not bring it back.
-- Given the correct read-out line, the model builds parts at the right size: true-size IoU 51 (vs 8 reading by
-  itself), size correlation 0.98. Reading is the only missing piece.
-- Picking among 8 candidates by mutual agreement adds ~3-4 points and makes every answer build; picking by OCR'd
-  dimensions did not help.
+- **Solved with a dedicated local 2B reader (`results/vlm_reader_v1/model`):** fine-tuning base Qwen3-VL-2B for 400
+  steps (`train_vlm_cq.py --readout_only`, 80 % cropped sheets) reached **90.5 % dimension F1** (90.8 % recall, 90.7 %
+  precision) on `draw3_val`. Feeding its `# read:` output into `vlm_draw3` jumped single-answer true-size IoU from
+  **8.2 → 56.6** (0.986 log-size correlation, 3.3 % median size error, 71.9 % within 5 %) and **Best-of-8 consensus to
+  62.2 / 62.7 true-size IoU** (99 % valid; +54.0 ± 1.3 paired vs `vlm_draw3`, +51.1 ± 1.4 vs `vlm_draw2`).
 
 ## Not done yet
 
-A reader (the base model fine-tuned to write the read-out line) feeding the CAD model, or re-training the line from
-the base model with a reading task kept in every mix. 
-A run on the 49 public CADGenBench tasks (no submission yet); section and detail views and callout notes in our
-drawings; a picker that redraws each candidate and compares it with the input sheet.
+Regenerating the full training set in Style v4 (`visible_hidden` + `tangent_edges: show`) and finishing writer SFT +
+abs-IoU GRPO to lift shape IoU back from ~59 to ~75+; full scoring on the 49 public CADGenBench tasks; section and
+detail views; a picker that redraws each candidate and compares it with the input sheet.

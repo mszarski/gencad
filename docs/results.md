@@ -41,9 +41,9 @@ metal, L-brackets and enclosures.
 | Claude Opus 5.5, zero-shot | 66.5 | 69.7 |
 | `vlm_grpo_self`, one answer | 66.5 | 68.8 |
 | `vlm_grpo_self`, full pipeline (orient + guarded revision) | 69.0 | – |
-| **`vlm_grpo_self`, best-of-9 picked by render agreement** | **71.9** | **73.6** |
+| **`vlm_grpo_self`, best-of-9 picked by matched render agreement** | **72.1** | **74.2** |
 
-Best-of-9 vs Claude: +5.4 ± 1.1 paired. Robustness: rotating the cameras by 15-30° still costs 12-19 points; the model
+Best-of-9 vs Claude: +5.6 ± 1.1 paired; matching candidate 448→128 px edge downsampling (`render_matched`) added +0.56 ± 0.16 detail over raw 128 px rendering. Robustness: rotating the cameras by 15-30° still costs 12-19 points; the model
 is tied to its training cameras.
 
 ## 4. Engineering drawings → part in millimetres
@@ -56,13 +56,14 @@ synthetic drawings are made with SolidCraft from our programs. See [drawings.md]
 | `vlm_draw2` | style v2 (parts at their dataset size) | 95 % | 59.9 | 74.8 | looked like it (2.6 % median size error) |
 | `vlm_draw2` | **style v3, random sizes 10-500 mm** | 96 % | **11.1** | 75.0 | **no** (size correlation -0.01) |
 | `vlm_draw3` (step 1000, stopped) | style v3 | 89 % | 8.2 | 56.0 | no (-0.01) |
-| `vlm_draw3` given the true read-out line | style v3 | 92 % | **51.2** | 54.6 | yes (0.98) |
+| `vlm_draw3` (s500) given the true read-out line | style v3 | 92 % | 51.2 | 54.6 | oracle (0.98) |
+| **`vlm_reader_v1` + `vlm_draw3`, one answer** | style v3 (559 sheets) | **90 %** | **56.6** | **58.5** | **yes** (0.986 corr, 3.3 % median err) |
+| **`vlm_reader_v1` + `vlm_draw3`, Best-of-8 consensus** | style v3 (559 / 533 sheets) | **99 %** | **62.2 / 62.7** | – | **yes** (+54.0 ± 1.3 vs `vlm_draw3`) |
 
-Reading: the earlier "true size" gains came from CAD-Recode parts all being 200 mm long, plus a dimensioning bug on
-round parts; the model learned shapes but not to read overall size. Style v3 fixes the drawings and varies every
-part's size, and its targets start by listing the dimensions read off the sheet. The deeper cause: our fine-tuned
-model line has lost the base model's ability to read text (base Qwen3-VL-2B reads 70 % of printed dimensions on these
-sheets, our render model 2 %); given correct numbers it builds at the right size.
+Reading: our render-trained line had lost the base VLM's text reading (70 % -> 2 % recall on printed dimensions). Fine-tuning
+a dedicated local 2B reader (`vlm_reader_v1`, 400 steps from base Qwen3-VL-2B) reached **90.5 % dimension F1** on cropped
+sheets; feeding its `# read:` line into `vlm_draw3` closes nearly 100 % of the size gap (56.6 true-size vs 58.5 shape-only
+on one answer, **62.2 / 62.7** with Best-of-8 consensus).
 
 ## Things that did not help
 

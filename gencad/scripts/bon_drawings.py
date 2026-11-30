@@ -119,7 +119,7 @@ def main():
     from pebble import ProcessPool
     res = {}
     with ProcessPool(max_workers=usable_cpus(), max_tasks=50) as pool:
-        fs = [(u, pool.schedule(pick, args=((g, c),), timeout=900)) for (u, _, g), c in zip(items, cands)]
+        fs = [(u, pool.schedule(pick, args=((g, c),), timeout=90)) for (u, _, g), c in zip(items, cands)]
         for u, f in fs:
             try:
                 res[u] = f.result()

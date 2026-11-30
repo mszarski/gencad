@@ -1037,12 +1037,20 @@ detail < 0.8. Use detail alongside own IoU from now on; RL reward planned as 0.6
   |---|---|---|---|---|---|---|
   | `vlm_draw2` (1-stage) | 11.1 | 75.0 | 95.9 | -0.006 | 4.3 % | +2.9 |
   | `vlm_draw3` s1000 (1-stage) | 8.2 | 56.0 | 89.4 | -0.014 | 2.8 % | — |
-  | **2-stage (`Qwen3-VL-2B` reader + `vlm_draw3`, CROP=1)** | **25.4** | 34.8 | 81.8 | **0.917** | **28.2 %** | **+17.28 +- 1.30** |
-  | `vlm_draw3` + GT `# read:` oracle | 51.2 | 54.6 | 92.3 | 0.976 | 62.8 % | +43.0 |
-  Caveat: `CROP=1` + zero-shot base reader recovers true mm scale (`size_corr` -0.01 -> +0.917, `abs_iou` 3x higher),
-  but drops `own_iou` (34.8 vs 56.0) because `vlm_draw3` was trained only 1000 steps on uncropped v3 sheets and zero-shot
-  free-form `SIZE:` occasionally swaps X/Y/Z axes. Next: regenerate v4 drawings + fine-tune a dedicated 2B `# read:`
-  reader + complete v4 SFT/GRPO.
+  | 2-stage (`Qwen3-VL-2B` zero-shot reader + `vlm_draw3`, CROP=1) | 25.4 | 34.8 | 81.8 | 0.917 | 28.2 % | +17.28 +- 1.30 |
+  | `vlm_draw3` s500 + GT `# read:` oracle | 51.2 | 54.6 | 92.3 | 0.976 | 62.8 % | +43.0 |
+  | **`vlm_reader_v1` (400 steps) + `vlm_draw3`, 1 answer** (`draweval_reader_v1`) | **56.6** | **58.5** | **90.3** | **0.986** | **71.9 %** | **+48.45 +- 1.47** |
+  | **`vlm_reader_v1` + `vlm_draw3`, Best-of-8** (`drawbon_reader_v1`, all 559 / 533 non-timeout) | **62.2 / 62.7** | — | **98.9 / 99.4** | — | — | **+54.04 +- 1.28** |
+- **Dedicated 2B `# read:` reader (`results/vlm_reader_v1/model`, job `6b0d350054072e8b71722246`):** fine-tuned
+  `Qwen/Qwen3-VL-2B-Instruct` with `train_vlm_cq.py --readout_only` on the 82,948 `draw3` sheets (balanced 35 % recode /
+  40 % gen / 25 % real, 80 % cropped, `bs=4, accum=8, lr=2e-5`). Note: full 2048 px step rate on H200 was 12.0 s/step
+  (slower than initial ~2.5 s/step estimate); loss converged 0.652 (s50) -> 0.123 (s400), where `draw3_val` validation
+  reached **`read_f1: 90.51 %`** (`recall 90.80 %, prec 90.73 %, size_exact 57.81 %`). Stopped cleanly after s400 save
+  (86.8 min, $7.23). End-to-end with `vlm_draw3` (`draweval_reader_v1`, `drawbon_reader_v1` + `drawbon_score_v1`,
+  gallery `results/draweval_reader_v1/gallery.png`): greedy `abs_iou` **56.6** (median size err **3.3 %**, recode 59.2,
+  rich `gt` 53.9), Best-of-8 consensus **62.7** on the 533 non-timeout parts (**62.2** across all 559 with greedy
+  fallback; `+51.10 +- 1.35` paired vs `vlm_draw2`; CADGenBench `cgb_sheets` valid **6/6**). Total session spend:
+  **$11.10** (within $12-$15 budget).
 - **Training, baseline & launcher fixes:** `mm/vlm_cad.py` removed `0.72` pixel-cap truncation, added `vllm_mm_kwargs`,
   fixed BPE boundary label masking in `encode_batch`; `train_vlm_grpo.py` fixed dynamic `1/len(keep)` grad scaling,
   filtered non-EOS truncated positive rollouts, cleaned `/tmp/edit_*`, split `dc`/`rich` val valid rates, and promoted
