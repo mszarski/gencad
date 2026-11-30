@@ -1,15 +1,14 @@
 """Dimensioned engineering drawings of our parts with SolidCraft (https://github.com/tangency-labs/solidcraft), with the
 list of every dimension placed (its kind and true value), for drawing -> CAD training data and dimension-reading tests.
 
-Per part: the STEP is inserted into a SolidCraft design (`file.insert_step`, coordinates kept), a drawing with the
-standard views (front, top, right, isometric) is created, then dimensions chosen from the B-rep are added with
-`drawing.dimension.add` by 3D points: overall X / Y / Z sizes between the part's true extreme points, levels of flat
-faces, every distinct concentric diameter on the view that sees it face on and each centre's position from the part's
-edge, and a few arc radii. A dimension SolidCraft refuses is
-dropped and the rest retried. The sheet is exported as PNG.
-
-  python scripts/make_drawing.py --steps data/rich/real/0/step --limit 40 --cli <solidcraft-cli> --out data/dimprobe
-writes <out>/<name>.png and <out>/dims.json ({name: [{kind, value, view}, ...]}).
+Style v4 fixes:
+  - Orthographic views render with `visible_hidden` + `tangent_edges: show` so interiors, shells, blind pockets,
+    counterbores, and fillets are actually visible; isometric view renders `shaded_visible` + `tangent_edges: show`.
+  - Scale-relative geometric tolerances (instead of hardcoded 0.1 / 0.5 mm) so 10 mm and 500 mm parts work identically.
+  - Fallback candidate edges on repeated-hole ("NX Ød") callouts so one rejected edge doesn't drop the group diameter.
+  - Alternating +/- `offset_mm` across both sides of each view so parallel dimensions don't collide in one pile.
+  - Temporary STEP files live inside `TemporaryDirectory` (zero `/tmp` leaks), and exported PNGs are optionally cropped
+    around drawn content so ~70 % of visual tokens aren't wasted on blank paper border.
 """
 import argparse
 import json
@@ -69,11 +68,7 @@ def _edge_points(shape, n=24):
 
 
 def choose_dims(shape, rng, max_circles=8, max_arcs=3, max_levels=2, max_per_centre=3):
-    """-> list of (view label, kind params, record) chosen from the B-rep of a cadquery shape.
-
-    Overall sizes are measured between the part's true extreme points (sampled along the edges, so round parts get
-    their real width), levels come from flat faces square to an axis, and every concentric diameter (outer, step, bore;
-    up to max_per_centre) is dimensioned."""
+    """-> list of (view label, kind params, record[, fallback_edges]) chosen from the B-rep of a cadquery shape."""
     from OCP.BRepAdaptor import BRepAdaptor_Curve
     from OCP.GeomAbs import GeomAbs_Circle
     pts = _edge_points(shape)
@@ -82,14 +77,21 @@ def choose_dims(shape, rng, max_circles=8, max_arcs=3, max_levels=2, max_per_cen
         return []
     lo, hi = pts.min(0), pts.max(0)                  # the part's true extent (edges sampled, circle extremes exact)
     span = hi - lo
-    tol = max(1e-4 * float(span.max()), 1e-6)
+    smax = max(float(span.max()), 1e-6)
+    tol = max(1e-4 * smax, 1e-6)
+    cen_quantum = max(5e-4 * smax, 1e-5)             # scale-relative centre & radius quantization (works at 10 mm and 500 mm)
+    rad_quantum = max(1e-4 * smax, 1e-5)
+    min_hole_off = 0.0025 * smax                     # 0.5 mm on a 200 mm part -> 0.025 mm on a 10 mm part
     out = []
 
-    def corner(axis, side):                       # a B-rep vertex at the true min / max of one axis (SolidCraft's
-        sel = verts[np.abs(verts[:, axis] - (lo if side == 0 else hi)[axis]) <= tol]    # linear dims need corners)
+    def q_val(x, q):
+        return round(float(x) / q) * q
+
+    def corner(axis, side):                          # a B-rep vertex at the true min / max of one axis
+        sel = verts[np.abs(verts[:, axis] - (lo if side == 0 else hi)[axis]) <= tol]
         return sel[np.argmin(np.linalg.norm(sel - lo, axis=1))] if len(sel) else None
 
-    big = {}                                       # per axis: a full circle seen edge-on whose diameter is the span
+    big = {}                                         # per axis: a full circle seen edge-on whose diameter is the span
     for e in shape.Edges():
         ad = BRepAdaptor_Curve(e.wrapped)
         if ad.GetType() != GeomAbs_Circle or not e.IsClosed():
@@ -103,7 +105,7 @@ def choose_dims(shape, rng, max_circles=8, max_arcs=3, max_levels=2, max_per_cen
             if axis != k and abs(2 * c.Radius() - span[axis]) <= 2 * tol:
                 big.setdefault(axis, (k, e.positionAt(0.5).toTuple()))
 
-    cyl = {}                                       # per axis, per side: a cylindrical face whose outline is the extreme
+    cyl = {}                                         # per axis, per side: a cylindrical face whose outline is the extreme
     for f in shape.Faces():
         if f.geomType() != "CYLINDER":
             continue
@@ -128,27 +130,27 @@ def choose_dims(shape, rng, max_circles=8, max_arcs=3, max_levels=2, max_per_cen
 
     axes = {0: ("Front", "horizontal"), 2: ("Front", "vertical"), 1: ("Right of Front", "horizontal")}
     for axis, (view, d) in axes.items():
-        if span[axis] <= 1e-3:
+        if span[axis] <= 1e-5 * smax:
             continue
         a, b = corner(axis, 0), corner(axis, 1)
         rec = {"kind": "overall", "axis": "xyz"[axis], "value": float(span[axis])}
         if a is not None and b is not None:
             out.append((view, {"linear": {"a": a.tolist(), "b": b.tolist(), "direction": d}}, rec))
-        elif axis in big:                          # a round part: the edge-on circle's line, in a view that sees it so
+        elif axis in big:                            # a round part: the edge-on circle's line, in a view that sees it so
             k, pt = big[axis]
             v2 = next((v for v, (look, h, vv) in VIEWS.items() if look != k and look != axis and axis in (h, vv)), None)
             if v2:
                 dd = "horizontal" if VIEWS[v2][1] == axis else "vertical"
                 out.append((v2, {"length": {"edge": list(pt), "direction": dd}}, rec))
         elif (axis, 0) in cyl and (axis, 1) in cyl and cyl[(axis, 0)][0] == cyl[(axis, 1)][0]:
-            k = cyl[(axis, 0)][0]                  # rounded ends: between the two end cylinders' far outlines
+            k = cyl[(axis, 0)][0]                    # rounded ends: between the two end cylinders' far outlines
             v2 = next((v for v, (look, h, vv) in VIEWS.items() if look != k and look != axis and axis in (h, vv)), None)
             if v2 and cyl[(axis, 0)][1] != cyl[(axis, 1)][1]:
                 dd = "horizontal" if VIEWS[v2][1] == axis else "vertical"
                 out.append((v2, {"silhouettes": {"a": {"face": list(cyl[(axis, 0)][1]), "side": "far"},
                                                  "b": {"face": list(cyl[(axis, 1)][1]), "side": "far"},
                                                  "direction": dd}}, rec))
-    levels = {0: set(), 1: set(), 2: set()}           # flat faces square to an axis, strictly inside the part
+    levels = {0: set(), 1: set(), 2: set()}          # flat faces square to an axis, strictly inside the part
     for f in shape.Faces():
         if f.geomType() != "PLANE":
             continue
@@ -159,12 +161,12 @@ def choose_dims(shape, rng, max_circles=8, max_arcs=3, max_levels=2, max_per_cen
             continue
         k = int(np.argmax(np.abs(nrm)))
         if abs(abs(nrm[k]) - 1) < 1e-6 and min(c[k] - lo[k], hi[k] - c[k]) > 0.02 * span[k]:
-            levels[k].add(round(float(c[k]), 3))
+            levels[k].add(q_val(c[k], rad_quantum))
     for axis, (view, d) in axes.items():
         L_ = sorted(levels[axis])
         rng.shuffle(L_)
         for L in L_[:max_levels]:
-            on = verts[np.abs(verts[:, axis] - L) <= max(tol, 1e-3)]
+            on = verts[np.abs(verts[:, axis] - L) <= max(2 * tol, rad_quantum * 2)]
             a = corner(axis, 0)
             if not len(on) or a is None:
                 continue
@@ -180,42 +182,44 @@ def choose_dims(shape, rng, max_circles=8, max_arcs=3, max_levels=2, max_per_cen
         ax = np.array(c.Axis().Direction().Coord())
         k = int(np.argmax(np.abs(ax)))
         if abs(abs(ax[k]) - 1) > 1e-6:
-            continue                                     # not parallel to a view direction
+            continue
         cen = np.array(c.Location().Coord())
         view = next(v for v, (look, _, _) in VIEWS.items() if look == k)
         pt = e.positionAt(0.5).toTuple()
-        key = (view, tuple(np.round(np.delete(cen, k), 1)))
+        key = (view, tuple(q_val(v, cen_quantum) for v in np.delete(cen, k)))
         radii = seen.setdefault(key, set())
-        r = round(c.Radius(), 2)
-        if r in radii or len(radii) >= max_per_centre:   # each distinct diameter at a centre, a few per centre
+        rq = q_val(c.Radius(), rad_quantum)
+        if rq in radii or len(radii) >= max_per_centre:
             continue
-        radii.add(r)
-        (circles if e.IsClosed() else arcs).append((view, k, cen, c.Radius(), pt, len(radii) == 1))
-    main = {}                                      # per view: the largest full circle (datum for round parts)
-    for view, k, cen, r, pt, first in circles:
+        radii.add(rq)
+        (circles if e.IsClosed() else arcs).append((view, k, cen, c.Radius(), pt, len(radii) == 1, rq))
+    main = {}                                        # per view: the largest full circle (datum for round parts)
+    for view, k, cen, r, pt, first, _ in circles:
         if view not in main or r > main[view][1]:
             main[view] = (cen, r, pt)
     rng.shuffle(circles)
     rng.shuffle(arcs)
-    groups = {}
-    for view, k, cen, r, pt, first in circles:
-        groups.setdefault((view, round(r, 2)), []).append(cen)
+    groups, group_pts = {}, {}
+    for view, k, cen, r, pt, first, rq in circles:
+        groups.setdefault((view, rq), []).append(cen)
+        group_pts.setdefault((view, rq), []).append(list(pt))
     called, called_n = set(), {}
-    for view, k, cen, r, pt, first in circles[:max_circles]:
-        n_same = len(groups[(view, round(r, 2))])
-        if n_same > 1:                             # repeated holes: one "4X Ø6.0" callout, positions of two
-            if (view, round(r, 2)) in called and called_n.get((view, round(r, 2)), 0) >= 2:
+    for view, k, cen, r, pt, first, rq in circles[:max_circles]:
+        n_same = len(groups[(view, rq)])
+        if n_same > 1:                               # repeated holes: one "4X Ø6.0" callout (with fallback edges!)
+            if (view, rq) in called and called_n.get((view, rq), 0) >= 2:
                 continue
-            if (view, round(r, 2)) not in called:
-                called.add((view, round(r, 2)))
+            if (view, rq) not in called:
+                called.add((view, rq))
+                alts = [p for p in group_pts[(view, rq)] if p != list(pt)]
                 out.append((view, {"radial": {"edge": list(pt), "diameter": True}},
-                            {"kind": "diameter", "value": 2 * r, "count": n_same}))
-            called_n[(view, round(r, 2))] = called_n.get((view, round(r, 2)), 0) + 1
+                            {"kind": "diameter", "value": 2 * r, "count": n_same, "_alt_edges": alts}))
+            called_n[(view, rq)] = called_n.get((view, rq), 0) + 1
         else:
             out.append((view, {"radial": {"edge": list(pt), "diameter": True}},
                         {"kind": "diameter", "value": 2 * r}))
         if not first:
-            continue                                     # position once per centre
+            continue
         _, h, v = VIEWS[view]
         for ax, d in ((h, "horizontal"), (v, "vertical")):
             a = corner(ax, 0)
@@ -225,15 +229,16 @@ def choose_dims(shape, rng, max_circles=8, max_arcs=3, max_levels=2, max_per_cen
                 ref, aa, kind = main[view][0][ax], {"centre": list(main[view][2])}, "hole_centre_distance"
             else:
                 continue
-            if abs(cen[ax] - ref) > 0.5:
+            if abs(cen[ax] - ref) > min_hole_off:
                 out.append((view, {"linear": {"a": aa, "b": {"centre": list(pt)}, "direction": d}},
                             {"kind": kind, "axis": "xyz"[ax], "value": float(abs(cen[ax] - ref))}))
-    radii = [round(r, 1) for *_, r, _, _ in arcs]
+    rad_q = max(1e-3 * smax, 0.05)
+    radii = [round(round(r / rad_q) * rad_q, 3) for *_, r, _, _, _ in arcs]
     common = max(set(radii), key=radii.count) if radii else None
     if common is not None and radii.count(common) >= 3 and rng.random() < 0.7:
         out.append(("NOTE", f"ALL RADII {common:g} UNLESS OTHERWISE MARKED", {"kind": "note_radius", "value": common}))
-        arcs = [a for a in arcs if round(a[3], 1) != common]
-    for view, k, cen, r, pt, _ in arcs[:max_arcs]:
+        arcs = [a for a in arcs if round(round(a[3] / rad_q) * rad_q, 3) != common]
+    for view, k, cen, r, pt, _, _ in arcs[:max_arcs]:
         out.append((view, {"radial": {"edge": list(pt)}}, {"kind": "radius", "value": r}))
     return out
 
@@ -249,13 +254,15 @@ def _slots(keep):
 
 
 def _place(view_id, kind, rec, i, decimals):
-    """dimension.add params with staggered placement so labels do not collide, and "NX" callouts."""
+    """dimension.add params with alternating-side staggered placement so labels do not collide, and 'NX' callouts."""
     p = {"view": view_id, "kind": kind, "decimals": decimals}
-    if "radial" in kind:                               # labels fanned out around the view, further out each time
+    if "radial" in kind:
         sx = 1 if i % 2 == 0 else -1
-        p["text"] = {"at": [sx * (28 + 7 * (i // 2)), 22 + 9 * i]}
+        sy = 1 if (i // 2) % 2 == 0 else -1
+        p["text"] = {"at": [sx * (28 + 9 * (i // 2)), sy * (22 + 9 * (i // 2))]}
     else:
-        p["offset_mm"] = 8 + 8 * i                     # parallel dims stacked outwards
+        sign = 1 if i % 2 == 0 else -1
+        p["offset_mm"] = sign * (10 + 9 * (i // 2))      # split parallel dims across both sides of the view
     if rec.get("count", 1) > 1:
         p["override_text"] = f"{rec['count']}X \u00d8{rec['value']:.{decimals}f}"
     return p
@@ -263,31 +270,31 @@ def _place(view_id, kind, rec, i, decimals):
 
 def make(args):
     r = _make(args)
-    if "collapsed curve" in str(r.get("error", "")):     # tiny features at the fitted scale: try the smallest sheet
+    if "collapsed curve" in str(r.get("error", "")):
         r = _make(args, paper="a4")
     return r
 
 
 def _make(args, paper=None):
-    src, name, cli, out_dir, seed, dpi = args
+    src, name, cli, out_dir, seed, dpi, do_crop = args[:7] if len(args) >= 7 else (*args, True)
     import cadquery as cq
     rng = random.Random(seed)
-    if src.lower().endswith((".step", ".stp")):
-        step = src
-        shape = cq.importers.importStep(step).val()
-    else:                                             # CadQuery source: build it and write a STEP to draw from
-        from mm.cadquery_io import run_cadquery
-        shape = run_cadquery(src)
-        if shape is None:
-            return {"name": name, "error": "program does not build"}
-        step = os.path.join(tempfile.gettempdir(), f"md_{os.getpid()}_{name}.step")
-        cq.exporters.export(cq.Workplane().add(shape), step)
-    dims = choose_dims(shape, rng)
     with tempfile.TemporaryDirectory() as tmp:
+        if src.lower().endswith((".step", ".stp")) and os.path.exists(src):
+            step = src
+            shape = cq.importers.importStep(step).val()
+        else:                                             # CadQuery source: build inside tmp so /tmp never leaks
+            from mm.cadquery_io import run_cadquery
+            shape = run_cadquery(src)
+            if shape is None:
+                return {"name": name, "error": "program does not build"}
+            step = os.path.join(tmp, f"{name}.step")
+            cq.exporters.export(cq.Workplane().add(shape), step)
+        dims = choose_dims(shape, rng)
         sc = os.path.join(tmp, "d.sc")
-        paper = paper or rng.choices(["a3", "a2", "a4"], weights=[0.5, 0.35, 0.15])[0]
+        paper = paper or rng.choices(["a3", "a2", "a4"], weights=[0.55, 0.25, 0.20])[0]
         width_mm = {"a2": 594, "a3": 420, "a4": 297}[paper]
-        dpi = dpi or int(round(2400 / (width_mm / 25.4)))            # ~2400 px wide whatever the sheet
+        dpi = dpi or int(round(2800 / (width_mm / 25.4)))            # higher base DPI before cropping
         o = _run(cli, [{"command": "file.insert_step", "params": {"path": os.path.abspath(step)}},
                        {"command": "drawing.create", "params": {
                            "standard_views": True, "units": "mm", "projection": rng.choice(["first", "third"]),
@@ -297,9 +304,12 @@ def _make(args, paper=None):
             return {"name": name, "error": str(o.get("error"))[:200]}
         dr = o[-1]
         sheet = dr["sheets"][0]
-        vid = {}                                    # our view names, whatever the projection angle calls them
+        vid, iso_id = {}, None
         for v in sheet["views"]:
-            if v["kind"] == "base" and not v["label"].lower().startswith("iso"):
+            lbl = str(v.get("label", "")).lower()
+            if v["kind"] == "base" and lbl.startswith("iso"):
+                iso_id = v["id"]
+            elif v["kind"] == "base":
                 vid["Front"] = v["id"]
             elif v.get("side") in ("above", "below"):
                 vid["Above Front"] = v["id"]
@@ -307,13 +317,23 @@ def _make(args, paper=None):
                 vid["Right of Front"] = v["id"]
         notes = [d for d in dims if d[0] == "NOTE"]
         vals = [rec["value"] for v, _, rec in dims if v != "NOTE"]
-        decimals = 0 if all(abs(x - round(x)) < 0.01 for x in vals) else rng.choices([1, 2], [0.7, 0.3])[0]
-        keep = [d for d in dims if d[0] in vid]
+        decimals = 0 if vals and all(abs(x - round(x)) < 0.01 for x in vals) else rng.choices([1, 2], [0.7, 0.3])[0]
+        keep = [[v, dict(kind), dict(rec)] for v, kind, rec in dims if v in vid]
         png = os.path.abspath(os.path.join(out_dir, f"{name}.png"))
-        for _ in range(12):                          # drop refused dimensions one at a time
-            cmds = [{"command": "drawing.open", "params": {"drawing": dr["id"]}}]
-            cmds += [{"command": "drawing.dimension.add", "params": _place(vid[v], kind, rec, slots, decimals)}
-                     for (v, kind, rec), slots in zip(keep, _slots(keep))]
+        style_cmds = []
+        if "Front" in vid:
+            style_cmds.append({"command": "drawing.view.edit",
+                               "params": {"view": vid["Front"], "set": {"visual_style": "visible_hidden",
+                                                                        "tangent_edges": "show"}}})
+        if iso_id:
+            style_cmds.append({"command": "drawing.view.edit",
+                               "params": {"view": iso_id, "set": {"visual_style": "shaded_visible",
+                                                                  "tangent_edges": "show"}}})
+        n_pre = 1 + len(style_cmds)
+        for _ in range(16):                          # drop or swap refused dimensions one at a time
+            cmds = [{"command": "drawing.open", "params": {"drawing": dr["id"]}}, *style_cmds]
+            cmds += [{"command": "drawing.dimension.add", "params": _place(vid[v], kind, rec, sl, decimals)}
+                     for (v, kind, rec), sl in zip(keep, _slots(keep))]
             cmds += [{"command": "drawing.note.add", "params": {
                 "anchor": {"sheet": sheet["name"]}, "content": txt, "at": [25, 45 + 8 * j], "cap_mm": 3.5}}
                 for j, (_, txt, _) in enumerate(notes)]
@@ -322,14 +342,26 @@ def _make(args, paper=None):
             o = _run(cli, cmds, tmp, "p2", ("--in", sc))
             if not isinstance(o, dict):
                 break
-            st = o.get("error", {}).get("step", -1)       # 1-based; step 1 is drawing.open
-            if not (2 <= st <= len(keep) + 1):
+            st = o.get("error", {}).get("step", -1)       # 1-based
+            idx = st - n_pre - 1
+            if not (0 <= idx < len(keep)):
                 return {"name": name, "error": str(o.get("error"))[:200]}
-            keep.pop(st - 2)
+            alts = keep[idx][2].get("_alt_edges") or []
+            if alts and "radial" in keep[idx][1]:         # try another hole in the same NX pattern before dropping!
+                nxt_edge = alts.pop(0)
+                keep[idx][1] = {"radial": {**keep[idx][1]["radial"], "edge": nxt_edge}}
+            else:
+                keep.pop(idx)
         else:
             return {"name": name, "error": "too many refused dimensions"}
-    return {"name": name, "dims": [{**rec, "view": v} for v, _, rec in keep + notes], "n_tried": len(dims),
-            "paper": paper, "decimals": decimals}
+        if do_crop and os.path.exists(png):
+            from PIL import Image
+            from mm.vlm_cad import crop_drawing_sheet
+            im = crop_drawing_sheet(Image.open(png).convert("RGB"))
+            im.save(png, optimize=True)
+    clean_dims = [{**{k: val for k, val in rec.items() if not k.startswith("_")}, "view": v}
+                  for v, _, rec in keep + notes]
+    return {"name": name, "dims": clean_dims, "n_tried": len(dims), "paper": paper, "decimals": decimals}
 
 
 def main():
@@ -338,7 +370,9 @@ def main():
     ap.add_argument("--codes_parquet", default=None, help="or: parquet with uid, code (CadQuery programs)")
     ap.add_argument("--cli", required=True)
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--dpi", type=int, default=0, help="0: per sheet size, ~2400 px wide")
+    ap.add_argument("--dpi", type=int, default=0, help="0: per sheet size, ~2800 px wide before crop")
+    ap.add_argument("--crop", action="store_true", default=True, help="crop empty white margin around views/dims")
+    ap.add_argument("--no_crop", dest="crop", action="store_false")
     ap.add_argument("--workers", type=int, default=usable_cpus())
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", required=True)
@@ -358,7 +392,7 @@ def main():
         items = [(os.path.splitext(f)[0], os.path.join(a.steps, f)) for f in files[:a.limit]]
     res = {}
     with ProcessPool(max_workers=a.workers, max_tasks=100) as pool:
-        futs = [(n, pool.schedule(make, args=((src, n, a.cli, a.out, a.seed + i, a.dpi),), timeout=600))
+        futs = [(n, pool.schedule(make, args=((src, n, a.cli, a.out, a.seed + i, a.dpi, a.crop),), timeout=600))
                 for i, (n, src) in enumerate(items)]
         for f, fu in futs:
             try:
@@ -369,7 +403,7 @@ def main():
     ok = {k: v["dims"] for k, v in res.items() if "dims" in v}
     dec = {k: v.get("decimals", 1) for k, v in res.items() if "dims" in v}
     json.dump(ok, open(os.path.join(a.out, "dims.json"), "w"), indent=0)
-    if codes:                                         # training rows: drawing -> the program that built it
+    if codes:
         import pandas as pd
         pd.DataFrame([{"uid": k, "code": codes[k], "png": f"{k}.png", "dims": json.dumps(v), "decimals": dec[k]}
                       for k, v in ok.items()]

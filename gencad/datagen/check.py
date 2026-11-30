@@ -29,13 +29,17 @@ def static_ok(code):
         if isinstance(node, ast.Import) and [a.name for a in node.names] != ["cadquery"]:
             return False, "only `import cadquery as cq` allowed"
     for node in ast.walk(tree):
-        if isinstance(node, (ast.For, ast.While, ast.FunctionDef, ast.Lambda, ast.ListComp, ast.GeneratorExp,
-                             ast.ImportFrom)):
+        if isinstance(node, (ast.For, ast.While, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                             ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.ImportFrom)):
             return False, f"{type(node).__name__} not allowed (code must be literal)"
-        if isinstance(node, ast.Name) and node.id in ("random", "math", "np", "open", "eval", "exec", "__import__"):
+        if isinstance(node, ast.Name) and node.id in ("random", "math", "np", "open", "eval", "exec", "__import__",
+                                                      "getattr", "setattr", "globals", "locals", "vars", "__builtins__"):
             return False, f"name {node.id} not allowed"
-    if not any(isinstance(n, ast.Assign) and any(getattr(t, "id", None) == "r" for t in n.targets) for n in tree.body):
-        return False, "no `r = ...`"
+        if isinstance(node, ast.Attribute) and node.attr in ("importStep", "importBrep", "importDXF", "__subclasses__"):
+            return False, f"attribute {node.attr} not allowed"
+    assigns_r = [n for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", None) == "r" for t in n.targets)]
+    if not assigns_r or tree.body[-1] is not assigns_r[-1]:
+        return False, "final statement must assign `r = ...`"
     return True, ""
 
 

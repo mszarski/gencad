@@ -43,6 +43,7 @@ class Node:
 
 
 _REG = []      # (TopoDS_Shape, Node) of every shape produced by a traced op
+_ACTIVE = False
 
 
 def _register(shape, node):
@@ -76,7 +77,6 @@ def install_hooks():
     from OCP.gp import gp_Trsf
     if getattr(S, "_sc_hooked", False):
         return
-    S._sc_hooked = True
     Solid, Shape, Mixin3D, Compound, Face = S.Solid, S.Shape, S.Mixin3D, S.Compound, S.Face
 
     def wrap_cls(cls, name, make):
@@ -84,6 +84,8 @@ def install_hooks():
 
         def f(klass, *a, **k):
             r = orig(*a, **k)
+            if not _ACTIVE:
+                return r
             return _register(r, make(*a, **k))
         setattr(cls, name, classmethod(f))
 
@@ -115,15 +117,33 @@ def install_hooks():
             raise Unsupported("box with a non-Z direction")
         return Node("box", {"l": length, "w": width, "h": height, "p": S.Vector(pnt)})
 
+    def mk_cone(radius1, radius2, height, pnt=S.Vector(0, 0, 0), dir=S.Vector(0, 0, 1), angleDegrees=360):  # noqa: A002
+        p0 = S.Vector(pnt)
+        dz = S.Vector(dir).normalized()
+        ref = S.Vector(1, 0, 0) if abs(dz.x) < 0.9 else S.Vector(0, 1, 0)
+        dx = dz.cross(ref).normalized()
+        pts = [p0]
+        if radius1 > 1e-9:
+            pts.append(p0 + dx * float(radius1))
+        if radius2 > 1e-9:
+            pts.append(p0 + dx * float(radius2) + dz * float(height))
+        pts.append(p0 + dz * float(height))
+        pts.append(p0)
+        face = Face.makeFromWires(S.Wire.makePolygon(pts), [])
+        return Node("revolve", {"face": face, "angle": float(angleDegrees), "p0": p0, "p1": p0 + dz})
+
     wrap_cls(Solid, "extrudeLinear", mk_extrude)
     wrap_cls(Solid, "revolve", mk_revolve)
     wrap_cls(Solid, "makeCylinder", mk_cyl)
     wrap_cls(Solid, "makeBox", mk_box)
-    for nm in ("makeCone", "makeSphere", "makeTorus", "makeWedge", "makeLoft", "sweep", "extrudeLinearWithRotation"):
+    wrap_cls(Solid, "makeCone", mk_cone)
+    for nm in ("makeSphere", "makeTorus", "makeWedge", "makeLoft", "sweep", "extrudeLinearWithRotation"):
         if hasattr(Solid, nm):
             o = getattr(Solid, nm)
 
             def bad(klass, *a, _nm=nm, _o=o, **k):
+                if not _ACTIVE:
+                    return _o(*a, **k)
                 raise Unsupported(_nm)
             setattr(Solid, nm, classmethod(bad))
 
@@ -132,6 +152,8 @@ def install_hooks():
     def make_compound(klass, listOfShapes):
         L = list(listOfShapes)
         r = oc(L)
+        if not _ACTIVE:
+            return r
         try:
             kids = [_node(s) for s in L]
         except Unsupported:
@@ -144,7 +166,7 @@ def install_hooks():
 
         def f(self, *others, **k):
             r = orig(self, *others, **k)
-            if not self.Solids():                        # 2D booleans inside sketches: not a body op
+            if not _ACTIVE or not self.Solids():        # inactive or 2D booleans inside sketches
                 return r
             return _register(r, Node(op, {}, [_node(self)] + [_node(o) for o in others]))
         setattr(cls, name, f)
@@ -157,6 +179,8 @@ def install_hooks():
 
     def clean(self):
         r = oclean(self)
+        if not _ACTIVE:
+            return r
         n = getattr(self, "_sc", None)
         return _register(r, n) if n is not None else r
     Shape.clean = clean
@@ -164,28 +188,69 @@ def install_hooks():
     def edge_pts(edgeList):
         return [tuple(e.positionAt(0.5).toTuple()) for e in edgeList]
 
-    ofil, ocha, oshell = Mixin3D.fillet, Mixin3D.chamfer, Shape.shell
+    def _face_interior_pt(f):
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+        from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+        from OCP.gp import gp_Pnt
+        verts, tris = f.tessellate(1e-2, 0.3)
+        if tris:
+            V = np.array([v.toTuple() for v in verts])
+            T = V[np.array(tris)]
+            areas = np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1)
+            c = T[int(np.argmax(areas))].mean(axis=0)
+            ext = BRepExtrema_DistShapeShape(f.wrapped, BRepBuilderAPI_MakeVertex(gp_Pnt(*map(float, c))).Vertex())
+            if ext.IsDone() and ext.NbSolution() >= 1:
+                return tuple(ext.PointOnShape1(1).Coord())
+            return tuple(map(float, c))
+        u0, u1, v0, v1 = f._uvBounds()
+        return tuple(BRepAdaptor_Surface(f.wrapped).Value((u0 + u1) / 2, (v0 + v1) / 2).Coord())
+
+    ofil, ocha, ohollow, odprism = Mixin3D.fillet, Mixin3D.chamfer, Mixin3D.hollow, Mixin3D.dprism
 
     def fillet(self, radius, edgeList):
         edgeList = list(edgeList)
         r = ofil(self, radius, edgeList)
+        if not _ACTIVE:
+            return r
         return _register(r, Node("fillet", {"r": radius, "pts": edge_pts(edgeList)}, [_node(self)]))
 
     def chamfer(self, length, length2, edgeList):
         edgeList = list(edgeList)
         r = ocha(self, length, length2, edgeList)
+        if not _ACTIVE:
+            return r
         return _register(r, Node("chamfer", {"d": length, "d2": length2, "pts": edge_pts(edgeList)}, [_node(self)]))
 
-    def shell(self, faceList, thickness, kind="arc"):
+    def hollow(self, faceList, thickness, kind="arc"):
         faceList = list(faceList)
-        r = oshell(self, faceList, thickness, kind)
-        pts = []
-        for f in faceList:
-            u0, u1, v0, v1 = f._uvBounds()
-            from OCP.BRepAdaptor import BRepAdaptor_Surface
-            pts.append(tuple(BRepAdaptor_Surface(f.wrapped).Value((u0 + u1) / 2, (v0 + v1) / 2).Coord()))
+        r = ohollow(self, faceList, thickness, kind=kind)
+        if not _ACTIVE:
+            return r
+        pts = [_face_interior_pt(f) for f in faceList]
         return _register(r, Node("shell", {"t": thickness, "pts": pts}, [_node(self)]))
-    Mixin3D.fillet, Mixin3D.chamfer, Shape.shell = fillet, chamfer, shell
+
+    def dprism(self, basis, profiles, depth=None, taper=0, upToFace=None, thruAll=True, additive=True):
+        profs = list(profiles)
+        if not _ACTIVE or not profs or not isinstance(profs[0], Face):
+            return odprism(self, basis, profs, depth, taper, upToFace, thruAll, additive)
+        r = odprism(self, basis, profs, depth, taper, upToFace, thruAll, additive)
+        if abs(taper or 0) > 1e-9 or upToFace is not None:
+            raise Unsupported("dprism taper/upToFace")
+        base_node = _node(self)
+        bb = self.BoundingBox()
+        span = 2.0 * max(bb.DiagonalLength, 1.0) + 10.0
+        tools = []
+        for fc in profs:
+            n = fc.normalAt(fc.Center())[0] if isinstance(fc.normalAt(fc.Center()), tuple) else fc.normalAt(fc.Center())
+            if thruAll or depth is None:
+                fc_s = fc.translate(n * (-span))
+                tools.append(Node("extrude", {"face": fc_s, "vec": n * (2.0 * span)}))
+            else:
+                tools.append(Node("extrude", {"face": fc, "vec": n * float(depth)}))
+        return _register(r, Node("join" if additive else "cut", {}, [base_node] + tools))
+
+    Mixin3D.fillet, Mixin3D.chamfer, Mixin3D.hollow, Mixin3D.dprism = fillet, chamfer, hollow, dprism
 
     oapply = Shape._apply_transform
 
@@ -193,6 +258,8 @@ def install_hooks():
         return any(w.IsSame(r.wrapped) for w, _ in _REG[start:])
 
     def apply_transform(self, Tr):
+        if not _ACTIVE:
+            return oapply(self, Tr)
         start = len(_REG)
         r = oapply(self, Tr)
         if recorded(r, start):
@@ -212,6 +279,8 @@ def install_hooks():
         orig = getattr(Shape, name)
 
         def f(self, *a, **k):
+            if not _ACTIVE:
+                return orig(self, *a, **k)
             start = len(_REG)
             t_in = self.wrapped.Location().Transformation()   # before: `move` changes self in place
             try:
@@ -231,6 +300,7 @@ def install_hooks():
         setattr(Shape, name, f)
     for nm in ("moved", "located", "move"):
         wrap_loc(nm)
+    S._sc_hooked = True
 
 
 # ------------------------------------------------------------------------------------------------ emission
@@ -298,6 +368,8 @@ def _moved_leaf(kid, m):
         a["vec"] = dr(a["vec"])
     elif kid.op == "revolve":
         a["p0"], a["p1"] = pt(a["p0"]), pt(a["p1"])
+    elif kid.op == "box":
+        a["p"] = pt(a["p"])
     else:
         a["p"], a["d"] = pt(a["p"]), dr(a["d"])
     return Node(kid.op, a)
@@ -313,7 +385,7 @@ def _uniq(xs):
 
 class Emitter:
     def __init__(self):
-        self.cmds, self.k, self.done, self.moved = [], 0, {}, set()
+        self.cmds, self.k, self.done, self.moved, self.consumed = [], 0, {}, set(), set()
         self.approx = 0
 
     def name(self, p="B"):
@@ -322,7 +394,7 @@ class Emitter:
 
     def bodies(self, node):
         """Realise a node -> list of body names (emits commands once per node)."""
-        if node.id in self.done:
+        if node.id in self.done and not any(b in self.consumed for b in self.done[node.id]):
             return self.done[node.id]
         op, a = node.op, node.args
         if op in ("extrude", "revolve"):
@@ -367,12 +439,14 @@ class Emitter:
             if len(tgt) > 1:                             # several target bodies: merge them first
                 self.cmds.append({"command": "solid.combine", "params": {
                     "target": tgt[0], "tools": tgt[1:], "operation": "join", "touching": "one_body"}})
+                self.consumed.update(tgt[1:])
                 tgt = tgt[:1]
             if tools:
                 p = {"target": tgt[0], "tools": tools, "operation": op}
                 if op == "join":
                     p["touching"] = "one_body"
                 self.cmds.append({"command": "solid.combine", "params": p})
+                self.consumed.update(tools)
             out = tgt
         elif op in ("fillet", "chamfer", "shell"):
             src = self.bodies(node.kids[0])
@@ -393,9 +467,13 @@ class Emitter:
             out = src
         elif op == "move":
             kid = node.kids[0]
-            if kid.op in ("extrude", "revolve", "cylinder") and kid.id not in self.done:
-                out = self.bodies(_moved_leaf(kid, a["m"]))  # fold the move into the feature: a fresh body
-            else:                                            # per placement (e.g. one cylinder per hole)
+            R = np.array(a["m"])[:, :3]
+            can_fold_box = kid.op == "box" and np.allclose(R, np.eye(3), atol=1e-6)
+            if (kid.op in ("extrude", "revolve", "cylinder") or can_fold_box) and (
+                kid.id not in self.done or any(b in self.consumed for b in self.done[kid.id])
+            ):
+                out = self.bodies(_moved_leaf(kid, a["m"]))
+            else:
                 src = self.bodies(kid)
                 p = {"bodies": src, "matrix": [[round(float(v), 12) for v in row] for row in a["m"]],
                      "tolerance": 1e-6}
@@ -409,19 +487,24 @@ class Emitter:
                 self.cmds.append({"command": "solid.move", "params": p})
         else:
             raise Unsupported(op)
-        # a node used twice would have its bodies consumed by the first combine: not handled (rare)
         self.done[node.id] = out
         return out
 
 
 def convert(code):
     """CadQuery source -> (cq shape, command list, info) ; raises Unsupported."""
+    global _ACTIVE
     install_hooks()
     from mm.cad_helpers import namespace
     _REG.clear()
     ns = namespace()
-    exec(code, ns)
-    r = ns["r"]
+    _ACTIVE = True
+    try:
+        exec(code, ns)
+    finally:
+        _ACTIVE = False
+        ns_r = ns.get("r")
+    r = ns_r
     shape = r.val() if hasattr(r, "val") else r
     if shape is None or not shape.isValid():
         raise Unsupported("program does not build")
@@ -526,17 +609,28 @@ def main():
     else:
         codes = pickle.load(open(a.preds, "rb"))["preds"][a.method]
     codes = codes[:a.limit]
+    own_tmp = a.keep is None
     tmp = a.keep or tempfile.mkdtemp()
     os.makedirs(tmp, exist_ok=True)
     from pebble import ProcessPool
-    rows = []
-    with ProcessPool(max_workers=a.workers, max_tasks=50) as pool:
-        futs = [pool.schedule(work, args=((c, a.cli, tmp, i),), timeout=300) for i, c in enumerate(codes) if c]
-        for fu in futs:
-            try:
-                rows.append(fu.result())
-            except Exception as e:  # noqa: BLE001
-                rows.append({"stage": "crash", "error": str(e)[:200]})
+    rows = [None] * len(codes)
+    try:
+        with ProcessPool(max_workers=a.workers, max_tasks=50) as pool:
+            futs = [(i, pool.schedule(work, args=((c, a.cli, tmp, i),), timeout=300))
+                    for i, c in enumerate(codes) if c]
+            for i, c in enumerate(codes):
+                if not c:
+                    rows[i] = {"stage": "empty", "error": "empty prediction"}
+            for i, fu in futs:
+                try:
+                    rows[i] = fu.result()
+                except Exception as e:  # noqa: BLE001
+                    rows[i] = {"stage": "crash", "error": str(e)[:200]}
+    finally:
+        if own_tmp:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     pickle.dump(rows, open(a.out, "wb"))
     import collections
     st = collections.Counter(r["stage"] for r in rows)

@@ -57,7 +57,7 @@ def main():
         g = llm.generate(reqs, SamplingParams(temperature=0.0, max_tokens=a.max_new_tokens, stop_token_ids=stop),
                          use_tqdm=False)
         s = llm.generate(reqs, SamplingParams(temperature=a.temp, n=a.n_samples, max_tokens=a.max_new_tokens,
-                                              stop_token_ids=stop, seed=0), use_tqdm=False)
+                                              stop_token_ids=stop), use_tqdm=False)
         preds = {"g": [o.outputs[0].text.strip() or None for o in g]}
         for k in range(a.n_samples):
             preds[f"s{k + 1}"] = [o.outputs[k].text.strip() or None for o in s]

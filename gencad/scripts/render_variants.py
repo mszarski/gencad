@@ -31,14 +31,19 @@ from mm.sysutil import usable_cpus  # noqa: E402
 VARIANTS = ["cam15", "cam30", "light", "color", "noedge", "lowres"]
 
 
-def rotate_dir(d, max_deg, rng):
-    """Rotate direction d by a random angle up to max_deg about a random axis perpendicular to it."""
-    d = d / np.linalg.norm(d)
-    a = rng.normal(size=3)
-    a -= a.dot(d) * d
-    a /= np.linalg.norm(a)
+def random_rot_matrix(max_deg, rng):
+    """Random 3D rigid rotation matrix of angle in [0.5 * max_deg, max_deg] about a uniform random axis."""
+    axis = rng.normal(size=3)
+    axis /= max(float(np.linalg.norm(axis)), 1e-12)
     t = np.radians(rng.uniform(0.5, 1.0) * max_deg)
-    return d * np.cos(t) + np.cross(a, d) * np.sin(t)
+    c, s = np.cos(t), np.sin(t)
+    K = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]], float)
+    return np.eye(3) + s * K + (1 - c) * (K @ K)
+
+
+def rotate_dir(d, max_deg, rng):
+    """Rotate direction(s) d by a single rigid 3D rotation up to max_deg."""
+    return d @ random_rot_matrix(max_deg, rng).T
 
 
 def render(tris, fid, d, size=448, margin=0.06, light=(0.4, 0.7), shade=(0.45, 0.5), bg=255, edges=True, tint=None):
@@ -86,32 +91,29 @@ def work(args):
     rng = np.random.default_rng(zlib.crc32(step.encode()))
     for var, stem in stems.items():
         os.makedirs(os.path.dirname(stem), exist_ok=True)
+        R_rig = np.eye(3)
+        kw, blur = {}, (var == "lowres")
+        if var in ("cam15", "cam30"):
+            R_rig = random_rot_matrix(15 if var == "cam15" else 30, rng)
+        elif var == "light":
+            kw = {"light": (-0.8, -0.3), "shade": (0.25, 0.65), "bg": 235}
+        elif var == "color":
+            kw = {"tint": (110, 150, 205), "bg": (248, 246, 240)}
+        elif var == "noedge":
+            kw = {"edges": False}
+        elif var.startswith("rand"):
+            r = np.random.default_rng(zlib.crc32((step + var).encode()))   # one draw per part and variant
+            jit = r.uniform(0, 30) if r.random() < 0.7 else 0.0
+            if jit > 0:
+                R_rig = random_rot_matrix(jit, r)
+            kw = {"light": (r.uniform(-1, 1), r.uniform(-1, 1)),
+                  "shade": (r.uniform(0.2, 0.5), r.uniform(0.4, 0.7)),
+                  "bg": int(r.uniform(215, 256)),
+                  "tint": tuple(int(x) for x in r.uniform(90, 235, 3)) if r.random() < 0.4 else None,
+                  "edges": r.random() >= 0.3}
+            blur = r.random() < 0.3
         for k, d0 in enumerate(DIRS):
-            d = d0.copy()
-            kw = {}
-            if var in ("cam15", "cam30"):
-                d = rotate_dir(d0, 15 if var == "cam15" else 30, rng)
-            elif var == "light":
-                kw = {"light": (-0.8, -0.3), "shade": (0.25, 0.65), "bg": 235}
-            elif var == "color":
-                kw = {"tint": (110, 150, 205), "bg": (248, 246, 240)}
-            elif var == "noedge":
-                kw = {"edges": False}
-            blur = var == "lowres"
-            if var.startswith("rand"):
-                r = np.random.default_rng(zlib.crc32((step + var).encode()))   # one draw per part and variant
-                if k == 0:
-                    look = {"jit": r.uniform(0, 30) if r.random() < 0.7 else 0.0,
-                            "light": (r.uniform(-1, 1), r.uniform(-1, 1)),
-                            "shade": (r.uniform(0.2, 0.5), r.uniform(0.4, 0.7)),
-                            "bg": int(r.uniform(215, 256)),
-                            "tint": tuple(int(x) for x in r.uniform(90, 235, 3)) if r.random() < 0.4 else None,
-                            "edges": r.random() >= 0.3, "blur": r.random() < 0.3}
-                if look["jit"] > 0:
-                    d = rotate_dir(d0, look["jit"], rng)
-                kw = {"light": look["light"], "shade": look["shade"], "bg": look["bg"], "edges": look["edges"],
-                      "tint": look["tint"]}
-                blur = look["blur"]
+            d = R_rig @ d0
             im = render(tris, fid, d, size=size, **kw)
             if blur:
                 im = im.resize((160, 160), Image.BILINEAR).resize((size, size), Image.BILINEAR)

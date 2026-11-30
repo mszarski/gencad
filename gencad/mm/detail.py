@@ -34,6 +34,8 @@ def mesh(shape):
             V.append(np.array([v.toTuple() for v in verts]))
             F.append(np.array(tri) + off)
             off += len(verts)
+    if not V:
+        raise ValueError("shape produced an empty surface mesh")
     return trimesh.Trimesh(np.concatenate(V), np.concatenate(F), process=False)
 
 
@@ -45,8 +47,11 @@ def _dist(points, m):
 
 
 def genus(shape):
+    from OCP.BRep import BRep_Tool
     S = max(len(shape.Shells()), 1)
-    V, E, F, L = len(shape.Vertices()), len(shape.Edges()), len(shape.Faces()), len(shape.Wires())
+    V = len(shape.Vertices())
+    E = sum(1 for e in shape.Edges() if not BRep_Tool.Degenerated_s(e.wrapped))
+    F, L = len(shape.Faces()), len(shape.Wires())
     return S - (V - E + 2 * F - L) / 2
 
 

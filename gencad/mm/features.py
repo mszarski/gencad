@@ -53,30 +53,38 @@ def _to_step(shape):
 
 def recognise(src):
     """src: STEP path or CadQuery shape. -> (OCC shape, [{family, record, faces: [OCC faces]}]) or None."""
+    import shutil
     import cadquery as cq
     import quiddity
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.TopoDS import TopoDS
-    step = src if isinstance(src, str) else _to_step(src)
-    shape = cq.importers.importStep(step).val().wrapped
-    E = quiddity.recognise_with_evidence(step)
-    E = json.loads(E) if isinstance(E, str) else E
-    ev = E.get("evidence") or {}
-    src_ids = [s["entity"] for s in ev.get("face_sources", [])]
-    order, kind = _parse(step)
-    faces = _occ_faces(shape)
-    if len(order) != len(faces) or sorted(order) != sorted(src_ids):
+    if src is None:
         return None
-    names = {0: "PLANE", 1: "CYLINDER", 2: "CONE", 3: "SPHERE", 4: "TORUS"}
-    pos = {f: i for i, f in enumerate(order)}
-    for fid, face in zip(order, faces):        # check the order-based mapping against surface types
-        k = kind.get(fid)
-        if k is not None and names.get(int(BRepAdaptor_Surface(TopoDS.Face_s(face)).GetType())) != k:
+    own_tmp = not isinstance(src, str)
+    step = src if not own_tmp else _to_step(src)
+    try:
+        shape = cq.importers.importStep(step).val().wrapped
+        E = quiddity.recognise_with_evidence(step)
+        E = json.loads(E) if isinstance(E, str) else E
+        ev = E.get("evidence") or {}
+        src_ids = [s["entity"] for s in ev.get("face_sources", [])]
+        order, kind = _parse(step)
+        faces = _occ_faces(shape)
+        if len(order) != len(faces) or sorted(order) != sorted(src_ids):
             return None
-    feats = [{"family": ft["family"], "record": ft.get("record", {}),
-              "faces": [faces[pos[src_ids[i]]] for i in ft.get("constituent_faces", [])]}
-             for ft in ev.get("features", [])]
-    return shape, feats
+        names = {0: "PLANE", 1: "CYLINDER", 2: "CONE", 3: "SPHERE", 4: "TORUS"}
+        pos = {f: i for i, f in enumerate(order)}
+        for fid, face in zip(order, faces):        # check the order-based mapping against surface types
+            k = kind.get(fid)
+            if k is not None and names.get(int(BRepAdaptor_Surface(TopoDS.Face_s(face)).GetType())) != k:
+                return None
+        feats = [{"family": ft["family"], "record": ft.get("record", {}),
+                  "faces": [faces[pos[src_ids[i]]] for i in ft.get("constituent_faces", [])]}
+                 for ft in ev.get("features", [])]
+        return shape, feats
+    finally:
+        if own_tmp:
+            shutil.rmtree(os.path.dirname(step), ignore_errors=True)
 
 
 def defeature(shape, feats):

@@ -2,25 +2,24 @@
 # Launch one pipeline stage as a Hugging Face Job. Run from this gencad/ folder after ./setup.sh.
 #
 #   export HF_TOKEN=hf_...                 # needs Jobs + write access
-#   jobs/launch.sh fetch                   # once: Drive + Text2CAD -> your bucket (CPU)
-#   jobs/launch.sh text                    # Text2CAD index only (if fetch ran before access was granted)
-#   jobs/launch.sh test                    # smoke tests on a GPU
-#   jobs/launch.sh export                  # embeddings with the released GenCAD checkpoints
-#   jobs/launch.sh embed
-#   RUN=mm_v1 jobs/launch.sh mm --modalities image text
-#   RUN=mm_v1 jobs/launch.sh eval
-#   RUN=ar_v1 jobs/launch.sh ar               # autoregressive decoder; then eval/visual with --ar_decoder
-#   OCC=1 RUN=visual_v1 jobs/launch.sh visual    # rendered GT-vs-generation grids (PRIOR=results/mm_v1/last.pt)
-#   RUN=repl jobs/launch.sh csr            # full replication from scratch: csr -> ccip -> export -> dp -> eval
+#   RUN=my_sft jobs/launch.sh vlmcq --model results/vlm_grpo_self/model --steps 2000 ...
+#   RUN=my_rl INIT=results/my_sft/model jobs/launch.sh vlmgrpo
+#   DRY=1 RUN=x jobs/launch.sh <stage>     # print the command only
 #
-# Overrides: FLAVOR, TIMEOUT, BUCKET (default <you>/gencad-work), IMAGE, plus any env knob from entry.sh
-# (RUN, EPOCHS, BS, LR, STEPS, CSR_CKPT, CCIP_CKPT, DP_CKPT, IMG_TYPE, OCC, HUB_REPO). DRY=1 prints the command.
+# Local data/ is automatically excluded from the upload snapshot (datasets live in hf://buckets/<you>/gencad-work).
 set -euo pipefail
-STAGE=${1:?usage: jobs/launch.sh <fetch|text|test|csr|ccip|export|embed|dp|mm|eval|ar|e2e|textcad|tokencad|vlmcad|vlmcq|vlmrl|vlmpred|vllmpred|revise|rftsample|vlmdpo|vlmgrpo|richgen|revdata|richrev|orient|realgen|mistral|richiou|featedit|selfsample|variants|upstream|baselines|geom|checkviews|render|fetchrecode|renderrecode|convertdc|cqiou|visual|shell> [args...]}; shift
+STAGE=${1:?usage: jobs/launch.sh <fetch|text|test|csr|ccip|export|embed|dp|mm|eval|ar|e2e|textcad|tokencad|vlmcad|vlmcq|vlmrl|vlmpred|vllmpred|revise|rftsample|vlmdpo|vlmgrpo|richgen|revdata|richrev|orient|realgen|mistral|richiou|featedit|selfsample|variants|draweval|drawgen|cgbscore|dimprobe|drawbon|blendeval|upstream|baselines|geom|checkviews|render|fetchrecode|renderrecode|convertdc|cqiou|visual|shell> [args...]}; shift
 : "${HF_TOKEN:?export HF_TOKEN first}"
 NS=${NS:-$(hf auth whoami --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("name") or d["user"])')}
 BUCKET=${BUCKET:-$NS/gencad-work}
-IMAGE=${IMAGE:-pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime}
+
+# drawgen needs glibc >= 2.39 for the prebuilt solidcraft-cli binary
+if [[ "$STAGE" == "drawgen" ]]; then
+  IMAGE=${IMAGE:-python:3.12-trixie}
+  LIGHT=${LIGHT:-1}
+else
+  IMAGE=${IMAGE:-pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime}
+fi
 
 # per-stage defaults: hardware and wall-clock limit
 case "$STAGE" in
@@ -45,7 +44,8 @@ case "$STAGE" in
   blendeval)    DF=a100-large;  DT=4h ;;
   featedit)     DF=cpu-xl;      DT=6h ;;
   revise)       DF=a100-large;  DT=3h ;;
-  eval)         DF=a10g-large;  DT=4h ;;
+  eval|visual)  DF=a10g-large;  DT=4h ;;
+  shell)        DF=cpu-upgrade; DT=2h ;;
   geom)         DF=cpu-performance; DT=8h ;;
   checkviews)   DF=cpu-upgrade; DT=2h ;;
   render)       DF=cpu-performance; DT=8h ;;
@@ -59,16 +59,18 @@ esac
 FLAVOR=${FLAVOR:-$DF}; TIMEOUT=${TIMEOUT:-$DT}
 
 # The job gets a dereferenced snapshot of this folder: setup.sh symlinks upstream GenCAD in, and symlinks
-# would not survive the upload. Large local outputs are left out (they live in the bucket).
+# would not survive the upload. Local data/ and results/ are excluded so launches stay tiny (<5 MB).
 [[ -d upstream ]] || { echo "run ./setup.sh first"; exit 1; }
-SNAP=$(mktemp -d)/code
-mkdir -p "$SNAP"
+SNAP_ROOT=$(mktemp -d)
+trap 'rm -rf "$SNAP_ROOT"' EXIT
+SNAP="$SNAP_ROOT/code"
+mkdir -p "$SNAP/data"
 tar -chf - --exclude=./upstream --exclude=.git --exclude=__pycache__ --exclude=./results \
-    --exclude=./data/emb --exclude=./data/dp --exclude=./data/cad_vec --exclude=./data/images \
-    --exclude=./data/sketches --exclude=./data/rich --exclude="./data/*.tar" . | tar -xf - -C "$SNAP"   # -h follows the setup.sh symlinks
+    --exclude=./data --exclude="*.pyc" . | tar -xf - -C "$SNAP"
+touch "$SNAP/data/.keep"
 
 ENVS=()
-for k in FEAT DRAW DRAWDIR SCALE SEED ALPHAS BLEND_PARTS LIGHT CGB_SHARD CGB_RAW INIT CHUNKS SPLIT RICH RICH_TEST REV REV_RICH RICH_SHARDS REAL SHARD N_SHARDS VLLM_NIGHTLY TEACHER RAND SELF PRIOR INIT_PRIOR PREDS RUN EPOCHS BS LR STEPS SAVE_EVERY CSR_CKPT CCIP_CKPT DP_CKPT IMG_TYPE OCC HUB_REPO; do
+for k in READER CROP NO_RECODE FEAT DRAW DRAWDIR SCALE SEED ALPHAS BLEND_PARTS LIGHT CGB_SHARD CGB_RAW INIT CHUNKS SPLIT RICH RICH_TEST REV REV_RICH RICH_SHARDS REAL SHARD N_SHARDS VLLM_NIGHTLY TEACHER RAND SELF PRIOR INIT_PRIOR PREDS RUN EPOCHS BS LR STEPS SAVE_EVERY CSR_CKPT CCIP_CKPT DP_CKPT IMG_TYPE OCC HUB_REPO; do
   [[ -n "${!k:-}" ]] && ENVS+=(--env "$k=${!k}")
 done
 

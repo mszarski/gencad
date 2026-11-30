@@ -1,0 +1,213 @@
+"""Regression tests for all audit fixes across VLM CadQuery, rendering, pickers, scaling, SolidCraft, and drawings."""
+import base64
+import io
+import os
+import pickle
+import random
+import subprocess
+import sys
+import tempfile
+
+import cadquery as cq
+import numpy as np
+from PIL import Image
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+
+def test_standalone_near_and_run_cadquery():
+    from mm.cad_helpers import make_standalone
+    from mm.cadquery_io import run_cadquery
+
+    code = (
+        "import cadquery as cq\n"
+        "r = cq.Workplane('XY').box(100, 60, 20).edges(near((50, 30, 0), (-50, 30, 0))).fillet(5)\n"
+    )
+    sa = make_standalone(code)
+    assert "def near(" in sa
+    # Must execute cleanly in a vanilla Python namespace without mm
+    ns = {"__builtins__": __builtins__}
+    exec(sa, ns)
+    assert ns["r"].val().isValid()
+
+    # Dangling 2D sketch on top of workplane stack must be rejected by run_cadquery
+    dangling = "import cadquery as cq\nr = cq.Workplane('XY').box(40, 40, 10).faces('>Z').workplane().rect(10, 10)"
+    assert run_cadquery(dangling) is None
+
+
+def test_vlm_cad_decoupled_readout_and_crop():
+    from mm.vlm_cad import crop_drawing_sheet, dims_readout, pixel_bounds
+
+    # Missing X overall dimension must keep explicit axis labels (`y 80.0, z 25.0`), and note_radius matches `:g`
+    dims = [
+        {"kind": "overall", "axis": "y", "value": 80.0},
+        {"kind": "overall", "axis": "z", "value": 25.0},
+        {"kind": "note_radius", "value": 2.5},
+    ]
+    ro = dims_readout(dims, decimals=2)
+    assert "size y 80.00, z 25.00" in ro
+    assert "r all 2.5" in ro and "2.50" not in ro
+
+    # Pixel bounds should allow full 2048^2 sheets without 0.72 truncation
+    lo, hi = pixel_bounds(2048)
+    assert lo == 448 * 448 and hi == 2048 * 2048
+
+    # Drawing sheet crop trims white margin around central ink
+    sheet = Image.new("RGB", (1000, 700), (255, 255, 255))
+    for x in range(300, 600):
+        for y in range(200, 450):
+            sheet.putpixel((x, y), (30, 30, 30))
+    cropped = crop_drawing_sheet(sheet)
+    assert cropped.width < 500 and cropped.height < 400
+
+
+def test_scale_program_fixes():
+    from mm.cadquery_io import run_cadquery
+    from scripts.scale_program import scale_and_check
+
+    # Top-level variables, multiplication `0.5 * 40`, `2 * R`, and positional `makeCylinder(..., Vector(0,1,0))`
+    code = (
+        "import cadquery as cq\n"
+        "L = 100\n"
+        "R = 8\n"
+        "cyl = cq.Solid.makeCylinder(R, 40, cq.Vector(0, -20, 0), cq.Vector(0, 1, 0))\n"
+        "r = cq.Workplane('XY').box(L, 2 * R + 40, 0.5 * 40).cut(cq.Workplane('XY').add(cyl))\n"
+    )
+    scaled = scale_and_check(code, 2.5)
+    assert scaled is not None
+    s0, s1 = run_cadquery(code), run_cadquery(scaled)
+    assert np.isclose(s1.BoundingBox().xlen, 2.5 * s0.BoundingBox().xlen, rtol=1e-3)
+    assert np.isclose(s1.Volume(), (2.5 ** 3) * s0.Volume(), rtol=1e-2)
+
+
+def test_render_matched_and_gt_free_pickers():
+    from mm.cadquery_io import iou, normalise, run_cadquery
+    from scripts.orient_fix import work as orient_work
+    from scripts.render_views import DIRS, render, render_matched, tessellate_cq
+    from scripts.revise_guard import agreement
+
+    # Filleted, holed part: exact GT candidate must beat featureless plain block on render agreement!
+    filleted = (
+        "import cadquery as cq\n"
+        "r = cq.Workplane('XY').box(100, 60, 30).edges('|Z').fillet(10).faces('>Z').workplane().hole(24)"
+    )
+    plain = "import cadquery as cq\nr = cq.Workplane('XY').box(100, 60, 30)"
+    with tempfile.TemporaryDirectory() as tmp:
+        stem = os.path.join(tmp, "part")
+        tris, fid = tessellate_cq(run_cadquery(filleted))
+        for k, d in enumerate(DIRS):
+            render(tris, fid, d, size=448).save(f"{stem}_{k}.png")
+            # render_matched at 128 must have 0.0 difference with downsampled 448 render
+            ref = np.asarray(Image.open(f"{stem}_{k}.png").convert("L").resize((128, 128), Image.BILINEAR), np.float32)
+            cand = np.asarray(render_matched(tris, fid, d, size=128), np.float32)
+            assert np.abs(cand - ref).max() == 0.0
+
+        ag_true = agreement((filleted, stem, [0, 1, 2, 3], 128))
+        ag_plain = agreement((plain, stem, [0, 1, 2, 3], 128))
+        assert ag_true == 0.0 and ag_true > ag_plain + 0.5
+
+        # Off-origin rotated part: orient_fix should rotate around bbox center and recover orientation without losing center
+        off_rot = (
+            "import cadquery as cq\n"
+            "r = cq.Workplane('XY').box(100, 60, 30).edges('|Z').fillet(10).faces('>Z').workplane().hole(24)"
+            ".rotate((0,0,0),(1,0,0),90).translate((200, -150, 80))"
+        )
+        fixed_code, best = orient_work((off_rot, stem, [0, 1, 2, 3], 128, 0.5))
+        assert best != 0
+        sh_fixed = run_cadquery(fixed_code)
+        assert sh_fixed is not None
+        bb = sh_fixed.BoundingBox()
+        assert np.allclose([(bb.xmin + bb.xmax) / 2, (bb.ymin + bb.ymax) / 2, (bb.zmin + bb.zmax) / 2],
+                           [200, -150, 80], atol=1.0)
+        assert iou(normalise(run_cadquery(filleted)), normalise(sh_fixed)) > 0.99
+
+        # pick_render and revise_guard CLI without --rows (GT-free mode)
+        p_path = os.path.join(tmp, "preds.pkl")
+        pickle.dump({"uids": ["u0"], "stems": [stem], "mode": "view4",
+                     "preds": {"g": [plain], "s1": [filleted]}}, open(p_path, "wb"))
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts/pick_render.py"),
+                            "--preds", p_path, "--out", os.path.join(tmp, "pick.json"), "--workers", "1"],
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0
+        picked = pickle.load(open(os.path.join(tmp, "pick_preds.pkl"), "rb"))
+        assert picked["preds"]["pick2"][0] == filleted
+
+
+def test_build_feature_edits_cutblind_and_sketch_fillet():
+    from mm.cadquery_io import run_cadquery
+    from scripts.build_feature_edits import candidates
+
+    # Comment with apostrophe + 2D sketch fillet + 3D cutBlind
+    code = (
+        "import cadquery as cq\n"
+        "# don't break on apostrophes\n"
+        "w0 = cq.Workplane('XY').sketch().rect(100, 60).vertices().fillet(8).finalize().extrude(20)\n"
+        "r = w0.faces('>Z').workplane().rect(30, 20).cutBlind(-8)\n"
+    )
+    cands = candidates(code)
+    # 2D sketch fillet must NOT be treated as a 3D fillet candidate; cutBlind must strip `.faces...>Z...rect...cutBlind`
+    assert all(k != "fillet" for k, _, _ in cands)
+    hole_cands = [(s, e) for k, s, e in cands if k == "hole"]
+    assert len(hole_cands) == 1
+    s, e = hole_cands[0]
+    ablated = code[:s] + code[e:]
+    sh = run_cadquery(ablated)
+    assert sh is not None and sh.Volume() > run_cadquery(code).Volume()
+
+
+def test_to_solidcraft_shell_enclosure():
+    from datagen.families import enclosure
+    from scripts.to_solidcraft import convert
+
+    code = enclosure.generate(random.Random(3))
+    shape, cmds, _ = convert(code)
+    assert shape is not None and any(c["command"] == "solid.shell" for c in cmds)
+
+
+def test_aligned_iou_and_rigid_camera_variants():
+    from scripts.aligned_iou import work as aligned_work
+    from scripts.render_variants import random_rot_matrix
+    from scripts.render_views import DIRS
+
+    gt = "import cadquery as cq\nr = cq.Workplane('XY').box(100, 50, 20)"
+    rot30 = "import cadquery as cq\nr = cq.Workplane('XY').box(100, 50, 20).rotate((0,0,0),(0,0,1),30)"
+    res = aligned_work((gt, rot30))
+    assert res["aligned"] > 0.98 and res["aligned"] > res["own"] + 0.15
+
+    # Rigid camera rig rotation preserves pairwise angles between all 4 views
+    rng = np.random.default_rng(42)
+    R = random_rot_matrix(25.0, rng)
+    D0 = DIRS / np.linalg.norm(DIRS, axis=1, keepdims=True)
+    D1 = (DIRS @ R.T) / np.linalg.norm(DIRS @ R.T, axis=1, keepdims=True)
+    assert np.allclose(D0 @ D0.T, D1 @ D1.T, atol=1e-6)
+
+
+def test_probe_dims_and_claude_grid_resolution():
+    from scripts.claude_baseline import extract_code, grid_png
+    from scripts.probe_dims import numbers, score
+
+    assert numbers("4X Ø6.0 : bolt holes\nOverall width : 120.5") == [6.0, 120.5]
+    assert numbers("import cadquery as cq\nw0=cq.Workplane('XY',origin=(0,0,-10))") == []
+    h, t, p = score([20.0, 100.0], [20.0, 100.0])
+    assert h == 2 and t == 2 and p == 2
+    assert extract_code("Here is code:\n```py\nimport cadquery as cq\nr = 1\n```") == "import cadquery as cq\nr = 1"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        stem = os.path.join(tmp, "v")
+        for k in range(4):
+            Image.new("RGB", (448, 448), (200, 200, 200)).save(f"{stem}_{k}.png")
+        b64 = grid_png(stem, "view4")
+        im = Image.open(io.BytesIO(base64.b64decode(b64)))
+        assert im.size == (896, 896)
+
+
+def test_features_no_tmp_leak():
+    from mm.features import recognise
+
+    before = set(os.listdir(tempfile.gettempdir()))
+    sh = cq.Workplane("XY").box(40, 40, 15).faces(">Z").workplane().hole(10).val()
+    res = recognise(sh)
+    after = set(os.listdir(tempfile.gettempdir()))
+    assert res is not None and any(f["family"] == "holes" for f in res[1])
+    assert after - before == set()

@@ -41,7 +41,7 @@ def work(args):
     gt_vec, code, stem, views, size = args
     from mm.cadquery_io import run_cadquery
     from scripts.cq_iou import score
-    from scripts.render_views import DIRS, render, tessellate_cq
+    from scripts.render_views import DIRS, render_matched, tessellate_cq
     r = score((gt_vec, code, "cadquery"))
     if r is None:
         return None                                   # GT does not build: part not scored
@@ -51,7 +51,7 @@ def work(args):
     tris, fid = tessellate_cq(shape)
     sil, pix = [], []
     for k, ref in zip(views, load_input(stem, views, size)):
-        img = np.asarray(render(tris, fid, DIRS[k], size=size), np.float32)
+        img = np.asarray(render_matched(tris, fid, DIRS[k], size=size), np.float32)
         a, b = img < 250, ref < 250
         sil.append((a & b).sum() / max((a | b).sum(), 1))
         pix.append(-np.abs(img - ref).mean())

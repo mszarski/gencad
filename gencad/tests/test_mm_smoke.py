@@ -222,13 +222,6 @@ def test_real_encoders():
     assert st(["a cube"]).shape[-1] == ie.dim  # shared text-image space
 
 
-if __name__ == "__main__":
-    fns = [v for k, v in dict(globals()).items() if k.startswith("test_") and callable(v)]
-    for fn in fns:
-        print(f"--- {fn.__name__}", flush=True)
-        fn()
-    print(f"ALL {len(fns)} TESTS PASSED")
-
 
 def test_best_of_n_picks_highest_scoring_decodable_candidate():
     import mm.rerank as rerank
@@ -504,3 +497,11 @@ def test_vlm_cq_script_end_to_end():
     r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=900)
     print(r.stdout[-3000:], r.stderr[-3000:])
     assert r.returncode == 0 and '"iou_gt"' in r.stdout and "cad-recode 4" in r.stdout
+
+
+if __name__ == "__main__":
+    fns = [v for k, v in dict(globals()).items() if k.startswith("test_") and callable(v)]
+    for fn in fns:
+        print(f"--- {fn.__name__}", flush=True)
+        fn()
+    print(f"ALL {len(fns)} TESTS PASSED")

@@ -28,23 +28,7 @@ def seed_of(*parts):
     return int.from_bytes(hashlib.sha256("|".join(map(str, parts)).encode()).digest()[:8], "little")
 
 
-def usable_cpus():
-    """CPUs we may actually use: the cgroup CPU quota if set (containers report the host's CPUs in os.cpu_count(),
-    and oversubscribing them makes every part time out), else the affinity mask."""
-    try:
-        quota, period = open("/sys/fs/cgroup/cpu.max").read().split()
-        if quota != "max":
-            return max(1, int(int(quota) / int(period)))
-    except (OSError, ValueError):
-        pass
-    try:
-        q = int(open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read())
-        p = int(open("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read())
-        if q > 0:
-            return max(1, q // p)
-    except (OSError, ValueError):
-        pass
-    return len(os.sched_getaffinity(0))
+from mm.sysutil import usable_cpus  # noqa: E402
 
 
 def make(args):

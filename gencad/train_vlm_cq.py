@@ -116,7 +116,7 @@ def _decode(vlm, uids, render_dir, text_index, modes, bs, max_new_tokens, rep=No
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=vlm.device.type == "cuda"):
                     _, texts = vlm.generate([images[i] for i in keep for _ in range(n)],
                                             [prompts[i] for i in keep for _ in range(n)],
-                                            max_new_tokens=max_new_tokens, **kw)
+                                            max_new_tokens=max_new_tokens, parse_deepcad=False, **kw)
                 for j, i in enumerate(keep):
                     got = [t.strip() or None for t in texts[j * n: (j + 1) * n]]
                     row[i] = got if rep else got[0]
@@ -207,8 +207,8 @@ def main():
     random.seed(0)
     np.random.seed(0)
     render_dir = os.path.join(a.data, "renders")
-    with open(os.path.join(a.data, "text_index.json")) as f:
-        text_index = json.load(f)
+    ti_path = os.path.join(a.data, "text_index.json")
+    text_index = json.load(open(ti_path)) if os.path.exists(ti_path) else {}
 
     if a.predict:                                     # test-set predictions for scripts/cq_iou.py
         with open(a.uids_from, "rb") as f:
@@ -224,30 +224,43 @@ def main():
         print(f"[done] {a.out_preds}")
         return
 
+    if a.drawings and a.drawing_p <= 0:
+        raise ValueError("--drawings specified with --drawing_p <= 0; pass e.g. --drawing_p 0.7")
+
     out = os.path.join(a.out_dir, a.name)
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "args.json"), "w") as f:
         json.dump(vars(a), f, indent=2)
 
     # --- DeepCAD: converted programs with a faithful conversion and a render, deduplicated by code
-    dc = pd.read_parquet(a.deepcad_cq)
-    with open(os.path.join(render_dir, "status.json")) as f:
-        rendered = {u for u, st in json.load(f).items() if st in ("ok", "skip")}
-    dc = dc[dc.ok & (dc.iou >= a.min_fidelity) & (dc.iou <= 1.001) & dc.uid.isin(rendered) & (dc.code.str.len() <= a.max_code_chars)]
-    tr_dc = dc[dc.split == "train"].drop_duplicates("code")
-    val = dc[dc.split == "validation"]
-    val = val[val.uid.map(lambda u: bool(text_index.get(u, {}).get("expert")))].head(a.eval_n)
-    items_dc = [(os.path.join(render_dir, u), c, u) for u, c in zip(tr_dc.uid, tr_dc.code)][: a.max_items]
+    items_dc, val_uids, val_gt = [], [], []
+    status_path = os.path.join(render_dir, "status.json")
+    if os.path.exists(a.deepcad_cq) and os.path.exists(status_path):
+        dc = pd.read_parquet(a.deepcad_cq)
+        with open(status_path) as f:
+            rendered = {u for u, st in json.load(f).items() if st in ("ok", "skip")}
+        dc = dc[dc.ok & (dc.iou >= a.min_fidelity) & (dc.iou <= 1.001) & dc.uid.isin(rendered)
+                & (dc.code.str.len() <= a.max_code_chars)]
+        tr_dc = dc[dc.split == "train"].drop_duplicates("code")
+        val = dc[dc.split == "validation"]
+        if text_index:
+            val = val[val.uid.map(lambda u: bool(text_index.get(u, {}).get("expert")))]
+        val = val.head(a.eval_n)
+        items_dc = [(os.path.join(render_dir, u), c, u) for u, c in zip(tr_dc.uid, tr_dc.code)][: a.max_items]
+        val_uids = [u for u in val.uid if os.path.exists(os.path.join(a.data, "cad_vec", u + ".h5"))]
+        val_gt = [gt_vec(a.data, u) for u in val_uids]
     # --- CAD-Recode: programs that rendered
-    rc = pd.read_parquet(a.recode)
-    status = {}
-    for fn in os.listdir(a.recode_renders):
-        if fn.startswith("status_") and fn.endswith(".json"):
-            with open(os.path.join(a.recode_renders, fn)) as f:
-                status.update(json.load(f))
-    rc = rc[(rc.split == "train") & rc.path.map(lambda p: status.get(p) in ("ok", "skip"))
-            & (rc.code.str.len() <= a.max_code_chars)]
-    items_rc = [(os.path.join(a.recode_renders, p[:-3]), c, None) for p, c in zip(rc.path, rc.code)][: a.max_items]
+    items_rc = []
+    if os.path.exists(a.recode) and os.path.isdir(a.recode_renders):
+        rc = pd.read_parquet(a.recode)
+        status = {}
+        for fn in os.listdir(a.recode_renders):
+            if fn.startswith("status_") and fn.endswith(".json"):
+                with open(os.path.join(a.recode_renders, fn)) as f:
+                    status.update(json.load(f))
+        rc = rc[(rc.split == "train") & rc.path.map(lambda p: status.get(p) in ("ok", "skip"))
+                & (rc.code.str.len() <= a.max_code_chars)]
+        items_rc = [(os.path.join(a.recode_renders, p[:-3]), c, None) for p, c in zip(rc.path, rc.code)][: a.max_items]
     items_rft = []
     if a.rft:
         rf = pd.read_parquet(a.rft)
@@ -312,22 +325,29 @@ def main():
     p_teacher = a.teacher_p if items_teacher else 0.0
     p_rev = a.revision_p if items_rev else 0.0
     p_draw = a.drawing_p if items_draw else 0.0
-    rest = 1 - p_rft - p_rich - p_teacher - p_rev - p_draw
+    rest = 1.0 - p_rft - p_rich - p_teacher - p_rev - p_draw
+    if rest < -1e-6:
+        raise ValueError(f"Sampling shares exceed 1.0 (sum={1.0 - rest:.3f}); adjust --rft_p/--rich_p/--teacher_p/--revision_p/--drawing_p")
+    rest = max(0.0, rest)
+    dc_share = a.deepcad_p if (items_dc and items_rc) else (1.0 if items_dc else 0.0)
+    rc_share = (1.0 - a.deepcad_p) if (items_dc and items_rc) else (1.0 if items_rc else 0.0)
     items = items_dc + items_rc + items_rft + items_rich + items_teacher + items_rev + items_draw
-    w = np.concatenate([np.full(len(items_dc), rest * a.deepcad_p / max(len(items_dc), 1)),
-                        np.full(len(items_rc), rest * (1 - a.deepcad_p) / max(len(items_rc), 1)),
+    if not items:
+        raise ValueError("No training items loaded from any source.")
+    w = np.concatenate([np.full(len(items_dc), rest * dc_share / max(len(items_dc), 1)),
+                        np.full(len(items_rc), rest * rc_share / max(len(items_rc), 1)),
                         np.full(len(items_rft), p_rft / max(len(items_rft), 1)),
                         np.full(len(items_rich), p_rich / max(len(items_rich), 1)),
                         np.full(len(items_teacher), p_teacher / max(len(items_teacher), 1)),
                         p_rev * np.asarray(w_rev, float),
                         np.full(len(items_draw), p_draw / max(len(items_draw), 1))])
+    if w.sum() <= 0:
+        w = np.ones(len(items), dtype=float)
+    w = w / w.sum()
     if items_rft:
         print(f"[data] rft targets {len(items_rft)} from {a.rft}, share {p_rft}", flush=True)
-    print(f"[data] deepcad train {len(items_dc)} (of {len(dc[dc.split == 'train'])} faithful), cad-recode "
-          f"{len(items_rc)}, val {len(val)}; deepcad share {a.deepcad_p}", flush=True)
+    print(f"[data] deepcad train {len(items_dc)}, cad-recode {len(items_rc)}, val {len(val_uids)}; deepcad share {dc_share}", flush=True)
     mode_p = {k: float(v) for k, v in (kv.split("=") for kv in a.mode_p.split(","))}
-    val_uids = list(val.uid)
-    val_gt = [gt_vec(a.data, u) for u in val_uids]
 
     vlm = VLMCad.from_pretrained(a.model, dtype=torch.float32)
     if a.grid_side:
@@ -351,6 +371,8 @@ def main():
     log = open(os.path.join(out, "log.jsonl"), "a")
 
     def evaluate(step):
+        if not val_uids:
+            return
         vlm.model.eval()
         vlm.model.gradient_checkpointing_disable()
         vlm.model.config.use_cache = True
@@ -377,12 +399,17 @@ def main():
         with open(os.path.join(out, "model", "step.json"), "w") as f:
             json.dump({"step": step, "args": vars(a)}, f)
 
+    def _seed_worker(_):
+        s = torch.initial_seed() % 2**32
+        np.random.seed(s)
+        random.seed(s)
+
     ds = Samples(items, text_index, a.levels, mode_p)
     sampler = WeightedRandomSampler(torch.as_tensor(w, dtype=torch.double), num_samples=a.steps * a.bs * a.accum,
                                     replacement=True)
     loader = DataLoader(ds, batch_size=a.bs, sampler=sampler, num_workers=a.workers, drop_last=True,
                         collate_fn=Collate(vlm.processor), pin_memory=True, persistent_workers=a.workers > 0,
-                        worker_init_fn=lambda _: np.random.seed(torch.initial_seed() % 2**32))
+                        worker_init_fn=_seed_worker)
     vlm.model.train()
     step, micro, t0, acc_loss = 0, 0, time.time(), 0.0
     for enc in loader:

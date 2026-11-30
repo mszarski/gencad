@@ -38,6 +38,23 @@ swap did not bring it back. Given the true read-out the model builds at size (51
 next would be a separate reader from the base model or a re-run of the line with a reading task kept in the mix.
 Spend this round ~$44.
 
+**Audit & pipeline fixes 2026-11-30:** fixed 20+ deterministic bugs across inference, rendering, SolidCraft conversion,
+drawings, scaling, SFT/GRPO training, baselines, and HF Jobs (`gencad/tests/test_pipeline_fixes.py`, 9/9 pass):
+- Added standalone `gencad/infer.py` (`--images`, `--step`, `--drawing --reader_model`) outputting standalone `.py`
+  (with `near()` inlined), `.step`, `.stl`, and `_preview.png` without needing dataset/GT files.
+- Fixed 3.5x 128 px edge-thickness bias in render selection (`render_matched`): re-scoring `gbon_real_0` on the 600 real
+  Fusion 360 parts (`results/gbon_real_0/pick_matched.json`) improved best-of-9 **own IoU 71.89 -> 72.09** and **detail
+  73.64 -> 74.20 (+0.56 +- 0.16, 3.5 sigma)**.
+- Fixed SolidCraft conversion (`Mixin3D.hollow` / `Mixin3D.dprism` / `Solid.makeCone`, `enclosure` 0 % -> 100 %, mean
+  IoU 99.2 %) and upgraded `make_drawing.py` to **Style v4** (`visible_hidden` dashed hidden lines, `tangent_edges: show`,
+  shaded iso, alternating offsets, connected-component auto-crop).
+- Verified zero-training two-stage local drawing pipeline (`READER=Qwen/Qwen3-VL-2B-Instruct CROP=1` + `vlm_draw3`,
+  `results/draweval_2stage_crop/draweval.json`): on `draw3_val` (559 random-sized sheets), **`abs_iou` jumped 8.2 -> 25.4
+  (+17.28 +- 1.30 paired; +14.34 +- 1.31 vs `vlm_draw2`)** and **`size_corr_log` jumped -0.014 -> +0.917** (caveat:
+  `own_iou` 34.8 because `vlm_draw3` only saw 1k steps on uncropped v3 sheets and zero-shot `SIZE:` occasionally swaps
+  axes). Eval spend this session: ~$0.60 (`a100-large` + `cpu-xl`). Next (awaiting user budget choice): regenerate Style v4
+  drawings + fine-tune a dedicated 2B `# read:` reader + finish Style v4 SFT/GRPO.
+
 ---
 
 ## 1. Goal

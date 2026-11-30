@@ -47,7 +47,7 @@ def candidates():
 def work(args):
     code, stem, views, size, margin = args
     from mm.cadquery_io import run_cadquery
-    from scripts.render_views import DIRS, render, tessellate_cq
+    from scripts.render_views import DIRS, render_matched, tessellate_cq
     from scripts.select_render import load_input
     if not code:
         return code, None
@@ -59,13 +59,19 @@ def work(args):
     scores = []
     for calls, m in candidates():
         t = tris @ m.T
-        scores.append(float(np.mean([-np.abs(np.asarray(render(t, fid, DIRS[k], size=size), np.float32) - ref).mean()
+        scores.append(float(np.mean([-np.abs(np.asarray(render_matched(t, fid, DIRS[k], size=size), np.float32) - ref).mean()
                                      for k, ref in zip(views, refs)])))
     best = int(np.argmax(scores))
     if best == 0 or scores[best] <= scores[0] + margin:
         return code, 0
     calls = candidates()[best][0]
-    return code.rstrip() + "\n" + "\n".join(f"r = r.rotate((0, 0, 0), {AX[ax]}, {deg})" for ax, deg in calls), best
+    bb = shape.BoundingBox()
+    cx, cy, cz = round((bb.xmin + bb.xmax) / 2, 6), round((bb.ymin + bb.ymax) / 2, 6), round((bb.zmin + bb.zmax) / 2, 6)
+    rot_lines = []
+    for ax, deg in calls:
+        ux, uy, uz = AX[ax]
+        rot_lines.append(f"r = r.rotate(({cx}, {cy}, {cz}), ({cx + ux}, {cy + uy}, {cz + uz}), {deg})")
+    return code.rstrip() + "\n" + "\n".join(rot_lines), best
 
 
 def main():

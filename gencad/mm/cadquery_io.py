@@ -280,15 +280,33 @@ def _loop_edges(curves, to2d, first=True):
     return out + closer
 
 
-def run_cadquery(code):
-    """Execute CadQuery source that assigns `r`; -> cadquery Shape (non-empty solid) or None."""
+def run_cadquery(code, single_solid=False):
+    """Execute CadQuery source that assigns `r`; -> cadquery Shape (non-empty 3D solid) or None."""
+    import cadquery as cq
     from mm.cad_helpers import namespace
+    if not code or not isinstance(code, str):
+        return None
+    # Strip leading comment-only lines cleanly (e.g. `# read: ...`) — exec handles comments natively,
+    # and reject Workplanes with multiple un-combined stack objects or 0 solids (such as dangling 2D wires).
     ns = namespace()                                    # cq + near() edge selector
     try:
         exec(code, ns)
         r = ns.get("r")
-        shape = r.val() if hasattr(r, "val") else r
-        if shape is None or not shape.isValid() or shape.Volume() <= 1e-9:
+        if r is None:
+            return None
+        if hasattr(r, "vals"):
+            vals = [o for o in r.vals() if isinstance(o, cq.Shape)]
+            if len(vals) != 1:
+                return None
+            shape = vals[0]
+        elif isinstance(r, cq.Shape):
+            shape = r
+        else:
+            return None
+        solids = shape.Solids()
+        if not solids or (single_solid and len(solids) != 1):
+            return None
+        if not shape.isValid() or shape.Volume() <= 1e-9:
             return None
         return shape
     except Exception:  # noqa: BLE001

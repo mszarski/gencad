@@ -129,24 +129,27 @@ def main():
         log.flush()
 
     render_dir = os.path.join(a.data, "renders")
-    with open(os.path.join(a.data, "text_index.json")) as f:
-        text_index = json.load(f)
-    expert = {}
-    dc = pd.read_parquet(a.deepcad_cq)
-    with open(os.path.join(render_dir, "status.json")) as f:
-        rendered = {u for u, st in json.load(f).items() if st in ("ok", "skip")}
-    dc = dc[dc.ok & dc.uid.isin(rendered)]
-    has = lambda u: os.path.exists(os.path.join(a.data, "cad_vec", u + ".h5")) and \
-        os.path.exists(os.path.join(render_dir, f"{u}_3.png"))  # noqa: E731
-    train = [u for u in dc[dc.split == "train"].drop_duplicates("code").uid if has(u)]
-    val = dc[(dc.split == "validation") & (dc.iou >= 0.95) & (dc.iou <= 1.001) & (dc.code.str.len() <= 2500)]
-    val = [u for u in val.uid if text_index.get(u, {}).get("expert") and has(u)][: a.eval_n]
-    for u in train + val:
-        if text_index.get(u, {}).get("expert"):
-            expert[u] = text_index[u]["expert"]
+    ti_path = os.path.join(a.data, "text_index.json")
+    text_index = json.load(open(ti_path)) if os.path.exists(ti_path) else {}
+    expert, train, val = {}, [], []
+    status_path = os.path.join(render_dir, "status.json")
+    if os.path.exists(a.deepcad_cq) and os.path.exists(status_path):
+        dc = pd.read_parquet(a.deepcad_cq)
+        with open(status_path) as f:
+            rendered = {u for u, st in json.load(f).items() if st in ("ok", "skip")}
+        dc = dc[dc.ok & dc.uid.isin(rendered)]
+        has = lambda u: os.path.exists(os.path.join(a.data, "cad_vec", u + ".h5")) and \
+            os.path.exists(os.path.join(render_dir, f"{u}_3.png"))  # noqa: E731
+        train = [u for u in dc[dc.split == "train"].drop_duplicates("code").uid if has(u)]
+        val_df = dc[(dc.split == "validation") & (dc.iou >= 0.95) & (dc.iou <= 1.001) & (dc.code.str.len() <= 2500)]
+        val = [u for u in val_df.uid if (not text_index or text_index.get(u, {}).get("expert")) and has(u)][: a.eval_n]
+        for u in train + val:
+            if text_index.get(u, {}).get("expert"):
+                expert[u] = text_index[u]["expert"]
     del text_index
     rich, rich_train, rich_valk = {}, [], []          # "rich:<j>:<shard>:<uid>" -> (render stem, GT CadQuery code)
     rich_by_dir, val_by_dir = [], []
+    seen_val_names = set()
     for j, rdir in enumerate(a.rich or []):
         part = {}
         for sh in sorted(os.listdir(rdir)):
@@ -161,10 +164,15 @@ def main():
         vk, tk = keys[: a.rich_val], keys[a.rich_val: a.rich_val + a.rich_max]
         rich.update({k: part[k] for k in vk + tk})
         rich_by_dir.append(tk)
-        val_by_dir.append((os.path.basename(rdir.rstrip("/")), vk))
+        base_name = os.path.basename(rdir.rstrip("/"))
+        vname = "rich" if base_name == "train" else base_name
+        if vname in seen_val_names:
+            vname = f"{vname}_{j}"
+        seen_val_names.add(vname)
+        val_by_dir.append((vname, vk))
         rich_train += tk
         rich_valk += vk
-        print(f"[data] rich {rdir}: {len(tk)} prompt parts, {len(vk)} val", flush=True)
+        print(f"[data] rich {rdir}: {len(tk)} prompt parts, {len(vk)} val ({vname}_view4)", flush=True)
     rich_w = np.array(a.rich_w if a.rich_w else [1.0] * len(rich_by_dir), float)
     rich_w = rich_w / rich_w.sum() if len(rich_w) else rich_w
     if rich_by_dir:
@@ -176,16 +184,21 @@ def main():
             gts[u] = gt_vec(a.data, u)
         return gts[u]
 
+    if a.edit_p > 0 and a.max_len < 8192:
+        a.max_len = 8192                              # two 896px grids + turn-1 code + turn-2 code exceed 4096 tokens
     modes = {k: float(v) for k, v in (kv.split("=") for kv in a.modes.split(","))}
     names, mp = list(modes), np.cumsum(np.array(list(modes.values())) / sum(modes.values()))
-    print(f"[data] {len(train)} train parts, {len(val)} val; modes {modes}; grid {configure(a.init)} px", flush=True)
+    grid_px = configure(a.init)
+    print(f"[data] {len(train)} train parts, {len(val)} val; modes {modes}; grid {grid_px} px", flush=True)
 
     # --- models: vLLM for sampling (bf16, in-process), HF policy for gradients (fp32 master weights)
     from vllm import LLM, SamplingParams
     from transformers import AutoProcessor
+    from mm.vlm_cad import vllm_mm_kwargs
     processor = AutoProcessor.from_pretrained(a.init)
     llm = LLM(model=a.init, dtype="bfloat16", max_model_len=a.max_len, limit_mm_per_prompt={"image": 2 if a.edit_p > 0 else 1},
-              gpu_memory_utilization=a.gpu_mem, enable_prefix_caching=True, generation_config="vllm", seed=a.seed)
+              mm_processor_kwargs=vllm_mm_kwargs(), gpu_memory_utilization=a.gpu_mem, enable_prefix_caching=True,
+              generation_config="vllm", seed=a.seed)
     vmodel = vllm_model(llm)
     tok = processor.tokenizer
     stop = [tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id]
@@ -282,24 +295,30 @@ def main():
         t0 = time.time()
         rec = {"step": step}
         greedy = SamplingParams(temperature=0.0, max_tokens=a.max_new_tokens, stop_token_ids=stop)
-        for mode in ("view1", "view4", "view1+expert"):
-            reqs = [request(*inputs(u, mode, True)) for u in val]
-            codes = [o.outputs[0].text.strip() or None for o in llm.generate(reqs, greedy, use_tqdm=False)]
-            rs = [r for r in scores(codes, val) if r is not None]
-            rec[mode] = {"iou_gt": round(100 * float(np.mean([r["gt"] for r in rs])), 2),
-                         "invalid": round(float(np.mean([not r["valid"] for r in rs])), 4)}
+        if val:
+            for mode in ("view1", "view4", "view1+expert"):
+                reqs = [request(*inputs(u, mode, True)) for u in val]
+                codes = [o.outputs[0].text.strip() or None for o in llm.generate(reqs, greedy, use_tqdm=False)]
+                rs = [r for r in scores(codes, val) if r is not None]
+                rec[mode] = {"iou_gt": round(100 * float(np.mean([r["gt"] for r in rs])), 2),
+                             "invalid": round(float(np.mean([not r["valid"] for r in rs])), 4)}
+        rich_scores = []
         for name, vk in val_by_dir:                   # held-out parts of each --rich dir, 4 views, own IoU
+            if not vk:
+                continue
             reqs = [request(*inputs(u, "view4", True)) for u in vk]
             codes = [o.outputs[0].text.strip() or None for o in llm.generate(reqs, greedy, use_tqdm=False)]
             rs_all = scores(codes, vk)
             rs = [r for r in rs_all if r is not None]
-            key = "rich_view4" if name == "train" else f"{name}_view4"
+            key = f"{name}_view4"
             rec[key] = {"iou_own": round(100 * float(np.mean([r["own"] for r in rs])), 2),
                         "detail": round(100 * float(np.mean([r.get("detail", 0.0) for r in rs])), 2),
                         "invalid": round(float(np.mean([not r["valid"] for r in rs])), 4)}
+            rich_scores.append((key, rec[key]["iou_own"]))
             if a.feat_w > 0:
                 rec[key]["feat"] = round(100 * float(np.mean([r.get("feat", 0.0) for r in rs])), 2)
             if a.edit_p > 0:                          # one greedy edit turn on top (unguarded)
+                import shutil
                 ereqs, _ = edit_requests([inputs(u, "view4", True)[0] for u in vk], codes, f"val{step}_{name}")
                 ecodes = [o.outputs[0].text.strip() or None for o in llm.generate(ereqs, greedy, use_tqdm=False)]
                 es = scores(ecodes, vk)
@@ -307,14 +326,20 @@ def main():
                 rec[key]["edit_own"] = round(100 * float(np.mean([r1["own"] for _, r1 in pairs])), 2)
                 rec[key]["edit_reward_gain"] = round(100 * float(np.mean([reward(r1, "rich:") - reward(r0, "rich:")
                                                                          for r0, r1 in pairs])), 2)
+                shutil.rmtree(scratch, ignore_errors=True)
         rec["eval_sec"] = round(time.time() - t0)
         emit(rec)
-        vk = next((k for k in ("real_train_view4", "rich_view4") if k in rec), None)
-        score = rec[vk]["iou_own"] if vk else rec.get("view4", {}).get("iou_gt")
-        if score is not None:
-            val_hist[step] = score
+        # Prefer any `real*` validation set if present, else mean of rich val sets, else DeepCAD view4
+        real_keys = [sc for k, sc in rich_scores if "real" in k and "rand" not in k]
+        val_sc = (float(np.mean(real_keys)) if real_keys
+                  else (float(np.mean([sc for _, sc in rich_scores])) if rich_scores
+                        else rec.get("view4", {}).get("iou_gt")))
+        if val_sc is not None:
+            val_hist[step] = val_sc
 
     def save(step):
+        if a.keep_ckpts and step not in val_hist:
+            evaluate(step)                            # ensure every saved checkpoint has a validation score
         sd = {k: v.to(torch.bfloat16) for k, v in vlm.model.state_dict().items()}
         for d in [os.path.join(out, "model")] + ([os.path.join(out, f"model_s{step}")] if a.keep_ckpts else []):
             vlm.model.save_pretrained(d, state_dict=sd, safe_serialization=True)
@@ -323,40 +348,47 @@ def main():
             with open(os.path.join(d, "step.json"), "w") as f:
                 json.dump({"step": step, "args": vars(a)}, f)
 
-    check_uid = val[0]
-    check_code = llm.generate([request(*inputs(check_uid, "view4", True))],
-                              SamplingParams(temperature=0.0, max_tokens=a.max_new_tokens, stop_token_ids=stop),
-                              use_tqdm=False)[0].outputs[0].text
-    sync_check("before training (should match)", check_uid, check_code)
+    check_uid = val[0] if val else (rich_valk[0] if rich_valk else None)
+    check_code = None
+    if check_uid is not None:
+        check_code = llm.generate([request(*inputs(check_uid, "view4", True))],
+                                  SamplingParams(temperature=0.0, max_tokens=a.max_new_tokens, stop_token_ids=stop),
+                                  use_tqdm=False)[0].outputs[0].text
+        sync_check("before training (should match)", check_uid, check_code)
     evaluate(0)
     sp = SamplingParams(n=a.group, temperature=a.temp, top_p=1.0, max_tokens=a.max_new_tokens, stop_token_ids=stop)
+    stop_set = set(stop)
     for step in range(1, a.steps + 1):
         t0 = time.time()
-        n_rich = sum(rng.random() < a.rich_p for _ in range(a.prompts)) if rich_train else 0
+        n_rich = (a.prompts if not train else sum(rng.random() < a.rich_p for _ in range(a.prompts))) if rich_train else 0
         dirs = rng.choices(range(len(rich_by_dir)), weights=rich_w, k=n_rich) if n_rich else []
-        uids = rng.sample(train, a.prompts - n_rich) + [rng.choice(rich_by_dir[j]) for j in dirs]
+        uids = (rng.sample(train, a.prompts - n_rich) if a.prompts - n_rich > 0 else []) + [rng.choice(rich_by_dir[j]) for j in dirs]
         items = [inputs(u, names[int(np.searchsorted(mp, rng.random()))]) for u in uids]
         outs = llm.generate([request(im, p) for im, p in items], sp, use_tqdm=False)
         seqs = [list(c.token_ids) for o in outs for c in o.outputs]
+        ended = [bool(c.finish_reason == "stop" or (c.token_ids and c.token_ids[-1] in stop_set))
+                 for o in outs for c in o.outputs]
         codes = [c.text.strip() or None for o in outs for c in o.outputs]
         t_gen = time.time() - t0
-        rs = scores(codes, [u for u in uids for _ in range(a.group)])
-        t_score = time.time() - t0 - t_gen
         rew_uids = [u for u in uids for _ in range(a.group)]
-        R = np.array([reward(r, u) for r, u in zip(rs, rew_uids)])   # rich: size unobservable -> own IoU (+ detail)
+        rs = scores(codes, rew_uids)
+        t_score = time.time() - t0 - t_gen
+        R = np.array([reward(r, u) for r, u in zip(rs, rew_uids)])
         R = R.reshape(a.prompts, a.group)
-        # sequences to train on: (token ids, images, prompt text or None, advantage)
         seq_img = [items[i // a.group][0] for i in range(len(seqs))]
         seq_txt = [items[i // a.group][1] for i in range(len(seqs))]
         groups = [R]
         ed_info = {}
         if a.edit_p > 0:                              # edit turn: start from one turn-1 sample per chosen rich prompt
+            import shutil
             ep = [p for p, u in enumerate(uids) if u.startswith("rich:") and rng.random() < a.edit_p]
             if ep:
                 starts = [p * a.group + rng.randrange(a.group) for p in ep]
                 ereqs, states = edit_requests([items[p][0] for p in ep], [codes[k] for k in starts], f"s{step}")
                 eouts = llm.generate(ereqs, sp, use_tqdm=False)
                 eseqs = [list(c.token_ids) for o in eouts for c in o.outputs]
+                eended = [bool(c.finish_reason == "stop" or (c.token_ids and c.token_ids[-1] in stop_set))
+                          for o in eouts for c in o.outputs]
                 ecodes = [c.text.strip() or None for o in eouts for c in o.outputs]
                 ers = scores(ecodes, [uids[p] for p in ep for _ in range(a.group)])
                 ER = np.array([reward(r, uids[p]) for r, p in zip(ers, [p for p in ep for _ in range(a.group)])])
@@ -366,20 +398,26 @@ def main():
                            "edit_reward": round(float(np.nanmean(ER)), 4),
                            "edit_better": round(float(np.nanmean(ER > R0[:, None] + 0.01)), 3)}
                 seqs += eseqs
+                ended += eended
                 codes += ecodes
                 seq_img += [states[j][0] for j in range(len(ep)) for _ in range(a.group)]
                 seq_txt += [states[j][1] for j in range(len(ep)) for _ in range(a.group)]
                 groups.append(ER)
+            shutil.rmtree(scratch, ignore_errors=True)
         adv_l, keep, off = [], [], 0
         for G in groups:
             std = np.nanstd(G, axis=1, keepdims=True)
             adv_g = (G - np.nanmean(G, axis=1, keepdims=True)) / (std + 1e-4)
             for i in range(G.size):
-                if np.isfinite(adv_g.flat[i]) and std.flat[i // a.group] > 1e-3 and seqs[off + i]:
-                    keep.append(off + i)
+                idx_seq = off + i
+                # Do not reinforce positive-advantage truncated run-ons that failed to emit EOS (<|im_end|>)
+                if (np.isfinite(adv_g.flat[i]) and std.flat[i // a.group] > 1e-3 and seqs[idx_seq]
+                        and (ended[idx_seq] or adv_g.flat[i] < 0)):
+                    keep.append(idx_seq)
             adv_l.append(adv_g.reshape(-1))
             off += G.size
         adv = np.concatenate(adv_l)
+        norm_denom = max(len(seqs), 1)                # fixed rollout denominator avoids 32x spikes when few groups vary
 
         vlm.model.train()
         vlm.model.config.use_cache = False
@@ -418,7 +456,7 @@ def main():
             lp = torch.log_softmax(logits, -1).gather(-1, enc["input_ids"][:, P:, None]).squeeze(-1)
             m = gen_mask.to(lp.device).float()
             A = torch.tensor([adv.flat[i] for i in idx], dtype=torch.float32, device=lp.device)
-            loss = -(A * (lp * m).sum(1) / m.sum(1)).sum() / max(len(keep), 1)
+            loss = -(A * (lp * m).sum(1) / m.sum(1)).sum() / norm_denom
             loss.backward()
             loss_sum += loss.item()
             del logits, lp
@@ -430,28 +468,39 @@ def main():
         opt.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
         sync()
-        if step == 1:
+        if step == 1 and check_uid is not None:
             sync_check("after step 1 (should match, and differ from before)", check_uid, check_code)
         valid = [r for r in rs if r is not None]
+        dc_valid = [r["gt"] for r, u in zip(rs, rew_uids) if r is not None and r["valid"] and not u.startswith("rich:")]
+        rich_valid = [r["own"] for r, u in zip(rs, rew_uids) if r is not None and r["valid"] and u.startswith("rich:")]
         emit({"step": step, "reward": round(float(np.nanmean(R)), 4),
-              "iou_valid": round(float(np.mean([r["gt"] for r in valid if r["valid"]] or [0])), 4),
-              "invalid": round(float(np.mean([not r["valid"] for r in valid])), 4), "kept": len(keep),
-              "len": round(float(np.mean([len(s) for s in seqs])), 1), "loss": round(loss_sum, 5),
-              "gnorm": round(gnorm, 3), "lr": sched.get_last_lr()[0], "t_gen": round(t_gen, 1),
-              "t_score": round(t_score, 1), "sec": round(time.time() - t0, 1), **ed_info})
+              "iou_dc_valid": round(float(np.mean(dc_valid)), 4) if dc_valid else None,
+              "iou_rich_valid": round(float(np.mean(rich_valid)), 4) if rich_valid else None,
+              "invalid": round(float(np.mean([not r["valid"] for r in valid])) if valid else 1.0, 4),
+              "kept": len(keep), "len": round(float(np.mean([len(s) for s in seqs])), 1),
+              "loss": round(loss_sum, 5), "gnorm": round(gnorm, 3), "lr": sched.get_last_lr()[0],
+              "t_gen": round(t_gen, 1), "t_score": round(t_score, 1), "sec": round(time.time() - t0, 1), **ed_info})
         if step % a.eval_every == 0 or step == a.steps:
             evaluate(step)
         if step % a.save_every == 0 or step == a.steps:
             save(step)
     pool.close()
-    if a.keep_ckpts:   # storage: keep only the best-val intermediate checkpoint (model/ = final stays)
+    if a.keep_ckpts:   # promote best-val checkpoint into out/model so downstream INIT=results/<run>/model gets best
         import shutil
         saved = [st for st in val_hist if os.path.isdir(os.path.join(out, f"model_s{st}"))]
         best = max(saved, key=lambda st: val_hist[st]) if saved else None
-        for d in os.listdir(out):
-            if d.startswith("model_s") and d != f"model_s{best}":
-                shutil.rmtree(os.path.join(out, d), ignore_errors=True)
-        print(f"[ckpt] kept model_s{best} (val {val_hist.get(best)}) + final model/", flush=True)
+        if best is not None and best != a.steps and val_hist[best] > val_hist.get(a.steps, -1e9):
+            final_dir = os.path.join(out, "model_final")
+            shutil.rmtree(final_dir, ignore_errors=True)
+            os.replace(os.path.join(out, "model"), final_dir)
+            shutil.copytree(os.path.join(out, f"model_s{best}"), os.path.join(out, "model"))
+            print(f"[ckpt] promoted best model_s{best} (val {val_hist[best]}) -> model/ (final saved at model_final/)",
+                  flush=True)
+        if best is not None:
+            for d in os.listdir(out):
+                if d.startswith("model_s") and d != f"model_s{best}":
+                    shutil.rmtree(os.path.join(out, d), ignore_errors=True)
+            print(f"[ckpt] kept model_s{best} (val {val_hist.get(best)})", flush=True)
     print(f"[done] {out}/model", flush=True)
 
 

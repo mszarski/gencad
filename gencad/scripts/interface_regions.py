@@ -16,11 +16,24 @@ import os
 import numpy as np
 
 
-def cylinders(shape, min_span_deg=324.0, min_r=0.2):
+def _canon_axis(ax):
+    """Deterministic unit axis sign canonicalization (lexicographic with tolerance, safe at 45 deg)."""
+    ax = ax / np.linalg.norm(ax)
+    for c in ax:
+        if abs(c) > 1e-6:
+            return -ax if c < 0 else ax
+    return ax
+
+
+def cylinders(shape, min_span_deg=324.0, min_r_frac=0.004):
     """-> [(kind 'hole'|'boss', axis point p0 at the low end, unit axis, height, radius)]."""
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.GeomAbs import GeomAbs_Cylinder
     import cadquery as cq
+    bb = shape.BoundingBox()
+    smax = max(bb.xlen, bb.ylen, bb.zlen, 1e-6)
+    min_r = min_r_frac * smax
+    q_len = max(5e-4 * smax, 1e-6)
     groups = {}
     for f in shape.Faces():
         ad = BRepAdaptor_Surface(f.wrapped)
@@ -30,10 +43,7 @@ def cylinders(shape, min_span_deg=324.0, min_r=0.2):
         r = cyl.Radius()
         if r < min_r:
             continue
-        ax = np.array(cyl.Axis().Direction().Coord())
-        ax = ax / np.linalg.norm(ax)
-        if ax[np.argmax(np.abs(ax))] < 0:
-            ax = -ax
+        ax = _canon_axis(np.array(cyl.Axis().Direction().Coord()))
         o = np.array(cyl.Axis().Location().Coord())
         o = o - np.dot(o, ax) * ax                       # canonical point on the axis line
         span = np.degrees(ad.LastUParameter() - ad.FirstUParameter())
@@ -44,13 +54,13 @@ def cylinders(shape, min_span_deg=324.0, min_r=0.2):
         radial = pt - (np.dot(pt - o, ax) * ax + o)
         concave = np.dot(nrm, radial) < 0                # normal points at the axis: material outside: a hole
         ts = [np.dot(np.array(v.toTuple()) - o, ax) for v in f.Vertices()] or [np.dot(pt - o, ax)]
-        key = (tuple(np.round(ax, 3)), tuple(np.round(o, 2)), round(r, 2), bool(concave))
+        key = (tuple(np.round(ax, 3)), tuple(np.round(o / q_len)), round(r / q_len), bool(concave))
         g = groups.setdefault(key, {"span": 0.0, "t": [], "ax": ax, "o": o, "r": r, "hole": concave})
         g["span"] += span
         g["t"] += ts
     out = []
     for g in groups.values():
-        if g["span"] < min_span_deg or max(g["t"]) - min(g["t"]) < 1e-3:
+        if g["span"] < min_span_deg or max(g["t"]) - min(g["t"]) < 1e-4 * smax:
             continue
         t0, t1 = min(g["t"]), max(g["t"])
         out.append(("hole" if g["hole"] else "boss", g["o"] + t0 * g["ax"], g["ax"], t1 - t0, g["r"]))

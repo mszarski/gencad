@@ -102,12 +102,15 @@ def main():
                 k += len(batch)
                 futs = []
                 for name in batch:
+                    if name not in stp:
+                        continue
                     path = os.path.join(root, "step", name + ".stp")
                     with open(path, "wb") as f:
                         f.write(z.read(stp[name]))
-                    futs.append((name, path, pool.schedule(
-                        work, args=((path, os.path.join(root, "renders", c, name), a.max_faces),), timeout=120)))
-                for name, path, fu in futs:
+                    stem = os.path.join(root, "renders", c, name)
+                    futs.append((name, path, stem, pool.schedule(
+                        work, args=((path, stem, a.max_faces),), timeout=120)))
+                for name, path, stem, fu in futs:
                     try:
                         ok, info = fu.result()
                     except Exception:  # noqa: BLE001
@@ -117,7 +120,12 @@ def main():
                                      "volume": info["volume"], "code": f'r = cq.importers.importStep("{path}")'})
                         kept += 1
                     else:
-                        os.remove(path)
+                        if os.path.exists(path):
+                            os.remove(path)
+                        for j in range(4):
+                            rp = f"{stem}_{j}.png"
+                            if os.path.exists(rp):
+                                os.remove(rp)
             print(f"[real] {c}: kept {kept} of {k} tried", flush=True)
     pd.DataFrame(rows).to_parquet(os.path.join(root, "parts.parquet"))
     print(f"[done] {len(rows)} parts -> {root}")

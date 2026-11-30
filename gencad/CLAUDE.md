@@ -1005,6 +1005,50 @@ detail < 0.8. Use detail alongside own IoU from now on; RL reward planned as 0.6
   writer; or redo the line from the base with a reading task in every mix (~$150+). From now on add a reading probe
   to evaluations so a lost skill shows up early. Checkpoint kept: `results/vlm_draw3/model` (s1000).
 
+### Full codebase & pipeline audit + fixes, Style v4 drawings, standalone `infer.py` (Nov 30)
+- **Standalone inference (`infer.py` + `mm/cad_helpers.py:make_standalone`):** single CLI for `--images`, `--step`, or
+  `--drawing` (with `--reader_model`), inlining `near()` into emitted `.py` files and writing `.step`, `.stl`, and
+  `_preview.png` without ground-truth files; `revise_guard.py` and `pick_render.py` made `--rows`-optional; `revise_vllm.py`
+  gained `--preds_in` so pre-oriented turn-1 programs feed turn 2; `orient_fix.py` rotates around the solid's bbox centre.
+- **Render-selector edge-thickness fix (`scripts/render_views.py:render_matched`):** input 448 px renders downsampled to
+  128 px had attenuated grey edges (~0.28 px), whereas candidate 128 px renders drew full 1 px black lines (3.5x thicker),
+  systematically penalizing fillets, chamfers, and holes in `pick_render` / `select_render` / `orient_fix` / `revise_guard`.
+  Re-scoring `results/gbon_real_0/preds.pkl` on the 600 real Fusion 360 parts (`results/gbon_real_0/pick_matched.json`,
+  job `6b0d22e56c5d61fff190c5da`, ~$0.05):
+  | method (600 real parts, view4) | own IoU | detail | paired vs old pick9 |
+  |---|---|---|---|
+  | `gbon_real_0` old `pick9` (128 px native) | 71.89 | 73.64 | — |
+  | **`gbon_real_0` `pick9` (`render_matched`)** | **72.09** | **74.20** | own **+0.20 +- 0.41**, detail **+0.56 +- 0.16** (3.5 sigma) |
+- **SolidCraft converter (`scripts/to_solidcraft.py`) & Style v4 drawings (`scripts/make_drawing.py`):**
+  - `to_solidcraft.py`: hooked `Mixin3D.hollow` (`Workplane.shell` never called selector `Shape.shell`), `Mixin3D.dprism`
+    (`.cutThruAll()`), and `Solid.makeCone` (`.cskHole()`); sampled trimmed face interiors via tessellation +
+    `BRepExtrema_DistShapeShape`; gated hooks on `_ACTIVE`; preserved `None` row alignment. `enclosure` conversion:
+    0/N -> 5/5 tested (mean IoU 99.2 %).
+  - `make_drawing.py` (Style v4): enabled `visual_style: "visible_hidden"` + `tangent_edges: "show"` on orthographic
+    views and `shaded_visible` + `tangent_edges: "show"` on iso (previously hidden lines and tangent edges were off,
+    making shelled enclosures and blind holes invisible); alternating `+/- offset_mm`; alternate-hole fallback for
+    `"NX Ød"` groups; scale-relative tolerances; connected-component border/title-block auto-cropping (`crop_drawing_sheet`).
+  - `scale_program.py`: scales top-level scalar variables (`L = 100`), fixes `a * b` ($k^2$) and `2 * var`, preserves
+    `makeCylinder`/`makeCone`/`Plane`/`transformed` direction vectors.
+- **Two-stage local drawing eval, zero retraining (`draweval_2stage_crop`, job `6b0d202d6c5d61fff190c374`, ~$0.55):**
+  `READER=Qwen/Qwen3-VL-2B-Instruct` + `CROP=1` reading sheets into `# read: ...`, prefilled into `vlm_draw3` on
+  `draw3_val` (559 random-sized 10-500 mm sheets):
+  | model on `draw3_val` (n=559) | abs IoU | own IoU | valid | size corr | within 5 % | paired abs vs `vlm_draw3` |
+  |---|---|---|---|---|---|---|
+  | `vlm_draw2` (1-stage) | 11.1 | 75.0 | 95.9 | -0.006 | 4.3 % | +2.9 |
+  | `vlm_draw3` s1000 (1-stage) | 8.2 | 56.0 | 89.4 | -0.014 | 2.8 % | — |
+  | **2-stage (`Qwen3-VL-2B` reader + `vlm_draw3`, CROP=1)** | **25.4** | 34.8 | 81.8 | **0.917** | **28.2 %** | **+17.28 +- 1.30** |
+  | `vlm_draw3` + GT `# read:` oracle | 51.2 | 54.6 | 92.3 | 0.976 | 62.8 % | +43.0 |
+  Caveat: `CROP=1` + zero-shot base reader recovers true mm scale (`size_corr` -0.01 -> +0.917, `abs_iou` 3x higher),
+  but drops `own_iou` (34.8 vs 56.0) because `vlm_draw3` was trained only 1000 steps on uncropped v3 sheets and zero-shot
+  free-form `SIZE:` occasionally swaps X/Y/Z axes. Next: regenerate v4 drawings + fine-tune a dedicated 2B `# read:`
+  reader + complete v4 SFT/GRPO.
+- **Training, baseline & launcher fixes:** `mm/vlm_cad.py` removed `0.72` pixel-cap truncation, added `vllm_mm_kwargs`,
+  fixed BPE boundary label masking in `encode_batch`; `train_vlm_grpo.py` fixed dynamic `1/len(keep)` grad scaling,
+  filtered non-EOS truncated positive rollouts, cleaned `/tmp/edit_*`, split `dc`/`rich` val valid rates, and promoted
+  best-val checkpoint to `out/model`; `claude_baseline.py` restored 896 px grids (was 224 px!) and 4,500-item batch
+  chunking; `jobs/launch.sh` auto-excludes `data/` in a temp snapshot (`tests/test_pipeline_fixes.py`: 9/9 pass).
+
 ### Visual check and an "own" IoU quirk (`scripts/gallery.py`, bucket `results/gallery/gallery_view4.png`)
 14 test parts (8 random novel, 4 where GRPO beats SFT most, 2 where it is worst): input, GT, SFT, Claude, full-res, GRPO,
 same iso camera. Simple novel parts (plates, bars, blocks with a hole) are right for every method; complex stepped

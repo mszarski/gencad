@@ -956,7 +956,7 @@ def op_shell(rng, st, T):
 
 
 def generate_mix(rng, hard=False):
-    for _attempt in range(6):
+    for _attempt in range(30):
         res = build_bodies(rng, hard)
         if res is None:
             continue

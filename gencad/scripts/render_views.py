@@ -71,37 +71,48 @@ def rasterize(P, z, size):
     """Z-buffer: P (F, 3, 2) pixel coords, z (F, 3) depth (larger = closer). -> triangle index per pixel (-1 = none)."""
     zbuf = np.full((size, size), -np.inf)
     tid = np.full((size, size), -1, np.int64)
+    if len(P) == 0:
+        return tid
+    ax, ay = P[:, 0, 0], P[:, 0, 1]
+    bx, by = P[:, 1, 0], P[:, 1, 1]
+    cx, cy = P[:, 2, 0], P[:, 2, 1]
+    den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
     lo = np.clip(np.floor(P.min(1)).astype(int), 0, size - 1)
     hi = np.clip(np.ceil(P.max(1)).astype(int), 0, size - 1)
-    for t in range(len(P)):
-        (x0, y0), (x1, y1) = lo[t], hi[t]
-        xs, ys = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
-        (ax, ay), (bx, by), (cx, cy) = P[t]
-        den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
-        if abs(den) < 1e-12:
-            continue
-        w0 = ((by - cy) * (xs - cx) + (cx - bx) * (ys - cy)) / den
-        w1 = ((cy - ay) * (xs - cx) + (ax - cx) * (ys - cy)) / den
-        w2 = 1 - w0 - w1
+    centers = np.arange(size, dtype=np.float64) + 0.5
+    valid = np.nonzero(np.abs(den) >= 1e-12)[0]
+    for t in valid:
+        x0, y0 = lo[t]
+        x1, y1 = hi[t]
+        xs = centers[None, x0: x1 + 1]
+        ys = centers[y0: y1 + 1, None]
+        inv_d = 1.0 / den[t]
+        dx, dy = xs - cx[t], ys - cy[t]
+        w0 = ((by[t] - cy[t]) * dx + (cx[t] - bx[t]) * dy) * inv_d
+        w1 = ((cy[t] - ay[t]) * dx + (ax[t] - cx[t]) * dy) * inv_d
+        w2 = 1.0 - w0 - w1
         inside = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
         if not inside.any():
             continue
         depth = w0 * z[t, 0] + w1 * z[t, 1] + w2 * z[t, 2]
         zb = zbuf[y0: y1 + 1, x0: x1 + 1]
         win = inside & (depth > zb)
-        zb[win] = depth[win]
-        tid[y0: y1 + 1, x0: x1 + 1][win] = t
+        if win.any():
+            zb[win] = depth[win]
+            tid[y0: y1 + 1, x0: x1 + 1][win] = t
     return tid
 
 
 def render(tris, fid, d, size=448, margin=0.06):
+    d = np.asarray(d, float)
     d = d / np.linalg.norm(d)
     up = np.array([0, 0, 1.0]) if abs(d[2]) < 0.99 else np.array([0, 1.0, 0])
     u = np.cross(up, d)
     u /= np.linalg.norm(u)
     v = np.cross(d, u)
-    c = (tris.reshape(-1, 3).max(0) + tris.reshape(-1, 3).min(0)) / 2
-    radius = np.linalg.norm(tris.reshape(-1, 3) - c, axis=1).max()
+    pts = tris.reshape(-1, 3)
+    c = (pts.max(0) + pts.min(0)) / 2
+    radius = max(float(np.linalg.norm(pts - c, axis=1).max()), 1e-9)
     T = tris - c
     s = size * (1 - 2 * margin) / (2 * radius)
     P = np.stack([T @ u * s + size / 2, -(T @ v) * s + size / 2], -1)            # (F, 3, 2)
@@ -119,6 +130,13 @@ def render(tris, fid, d, size=448, margin=0.06):
     edge[1:, :] |= f[1:, :] != f[:-1, :]
     a[edge] = 40
     return Image.fromarray(a)
+
+
+def render_matched(tris, fid, d, size=128, native_size=448):
+    """Render at `native_size` and downsample with BILINEAR to `size`, matching `load_input` on 448 px renders so
+    1-px B-rep edges have identical thickness/contrast instead of penalizing fillets, chamfers, and holes."""
+    im = render(tris, fid, d, size=native_size)
+    return im if size == native_size else im.resize((size, size), Image.BILINEAR)
 
 
 def render_uid(args):

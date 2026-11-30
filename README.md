@@ -38,7 +38,8 @@ More: [docs/how-it-works.md](docs/how-it-works.md). Drawings and CADGenBench: [d
 cd gencad
 pip install torch torchvision -r jobs/requirements-job.txt   # + cadquery pebble h5py trimesh pyarrow
 ./setup.sh                                                   # fetches upstream GenCAD (not redistributed here)
-python -m pytest tests/test_mm_smoke.py -q                   # CPU smoke tests, ~1-2 min
+python -m pytest tests/test_pipeline_fixes.py tests/test_mm_smoke.py -q
+python infer.py --model results/vlm_grpo_self/model --step my_part.step --best_of 9 --orient --out out/part
 ```
 
 Running models, evaluating, and launching training on Hugging Face Jobs: [docs/getting-started.md](docs/getting-started.md).
@@ -47,6 +48,7 @@ Running models, evaluating, and launching training on Hugging Face Jobs: [docs/g
 
 | path | what |
 |---|---|
+| `gencad/infer.py` | standalone end-to-end CLI: images, STEP, or engineering drawing → standalone `.py`, `.step`, `.stl`, preview |
 | `gencad/mm/` | model wrapper (`vlm_cad.py`: prompts, view grid, drawings), CadQuery execution and IoU (`cadquery_io.py`), scoring helpers |
 | `gencad/train_vlm_cq.py`, `gencad/train_vlm_grpo.py` | supervised fine-tuning; online RL (GRPO) |
 | `gencad/scripts/` | data building, prediction (vLLM), scoring, best-of-N picking, drawings, galleries |

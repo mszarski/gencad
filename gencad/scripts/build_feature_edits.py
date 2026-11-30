@@ -27,47 +27,93 @@ from mm.sysutil import usable_cpus  # noqa: E402
 
 FEATURE_OPS = ("fillet", "chamfer", "hole", "cboreHole", "cskHole", "cutBlind", "cutThruAll", "cut", "union")
 SELECTORS = ("edges", "faces", "vertices", "workplane", "pushPoints", "center", "rarray", "polarArray", "tag",
-             "transformed")
+             "transformed", "copyWorkplane")
+PROFILE_OPS = SELECTORS + ("rect", "circle", "slot2D", "polygon", "polyline", "close", "moveTo", "lineTo",
+                           "vLine", "hLine", "vLineTo", "hLineTo", "threePointArc", "radiusArc", "sagittaArc",
+                           "tangentArcPoint", "offset2D", "placeSketch", "sketch", "finalize", "assemble",
+                           "segment", "arc", "push", "regularPolygon", "parray", "rarray", "slot", "trapezoid")
+
+
+def _line_offsets(code):
+    offs = [0]
+    for ln in code.splitlines(keepends=True):
+        offs.append(offs[-1] + len(ln))
+    return offs
 
 
 def calls(code):
-    """All `.name(args)` spans at any nesting depth: [(name, start, end)] (end exclusive, after the ')')."""
+    """All `.name(args)` spans via Python's tokenizer (safe with comments, multiline strings, and whitespace):
+    -> [(name, start_char, end_char)]."""
+    import io
+    import tokenize
+    offs = _line_offsets(code)
+    pos = lambda rc: offs[rc[0] - 1] + rc[1]  # noqa: E731
+    try:
+        toks = list(tokenize.generate_tokens(io.StringIO(code).readline))
+    except (tokenize.TokenError, IndentationError):
+        return []
     out = []
-    for m in re.finditer(r"\.([A-Za-z_]\w*)\(", code):
-        depth, j = 0, m.end() - 1
-        while j < len(code):
-            c = code[j]
-            if c in "([{":
-                depth += 1
-            elif c in ")]}":
-                depth -= 1
-                if depth == 0:
-                    break
-            elif c in "'\"":
-                j = code.index(c, j + 1)
-            j += 1
-        out.append((m.group(1), m.start(), j + 1))
+    n_tok = len(toks)
+    for i in range(n_tok - 2):
+        if (toks[i].type == tokenize.OP and toks[i].string == "."
+                and toks[i + 1].type == tokenize.NAME
+                and toks[i + 2].type == tokenize.OP and toks[i + 2].string == "("):
+            depth, j = 0, i + 2
+            while j < n_tok:
+                if toks[j].type == tokenize.OP and toks[j].string in "([{":
+                    depth += 1
+                elif toks[j].type == tokenize.OP and toks[j].string in ")]}":
+                    depth -= 1
+                    if depth == 0:
+                        out.append((toks[i + 1].string, pos(toks[i].start), pos(toks[j].end)))
+                        break
+                j += 1
     return out
 
 
+def _prev_call(by_end, pos, code):
+    """Find a call ending at `pos` (allowing whitespace/line-continuation between chained `.foo()` calls)."""
+    while pos > 0 and code[pos - 1] in " \t\r\n\\":
+        pos -= 1
+    return by_end.get(pos)
+
+
 def candidates(code):
-    """Deletable spans [(kind, start, end)], each removing one feature operation."""
+    """Deletable spans [(kind, start, end)], each removing one 3D feature operation cleanly."""
     cs = calls(code)
     by_end = {e: (n, s, e) for n, s, e in cs}
+    # Identify `.sketch() ... .finalize()` spans so 2D Sketch `.vertices().fillet()` is not treated as a 3D fillet
+    sketch_ranges = []
+    sk_start = None
+    for n, s, e in cs:
+        if n == "sketch" and sk_start is None:
+            sk_start = s
+        elif n == "finalize" and sk_start is not None:
+            sketch_ranges.append((sk_start, e))
+            sk_start = None
+    in_sketch = lambda p: any(a <= p < b for a, b in sketch_ranges)  # noqa: E731
+
     out = []
     for n, s, e in cs:
         args = code[s:e]
         if n in ("fillet", "chamfer", "hole", "cboreHole", "cskHole", "cutBlind", "cutThruAll"):
-            start = s                                   # extend back over the selectors chained right before it
-            while start in by_end and by_end[start][0] in SELECTORS:
-                start = by_end[start][1]
+            if n in ("fillet", "chamfer") and in_sketch(s):
+                continue
+            allowed = PROFILE_OPS if n in ("cutBlind", "cutThruAll") else SELECTORS
+            start = s
+            while True:
+                prev = _prev_call(by_end, start, code)
+                if prev is None or prev[0] not in allowed:
+                    break
+                start = prev[1]
             out.append((n if n in ("fillet", "chamfer") else "hole", start, e))
         elif n in ("cut", "union") and len(args) > 40:  # a sub-shape boolean
             out.append((n, s, e))
         elif n in ("circle", "rect", "polygon", "slot2D") and "mode='s'" in args.replace('"', "'"):
             start = s
-            if start in by_end and by_end[start][0] == "push":
-                start = by_end[start][1]
+            prev = _prev_call(by_end, start, code)
+            if prev is not None and prev[0] == "push":
+                start = prev[1]
             out.append(("sketch_cut", start, e))
     return out
 

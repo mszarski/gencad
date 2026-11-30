@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # usage: final_chain.sh <prefix: final2> <orient prefix: or2> <compare prefix: final>
 # raw score + guard, then (after orient jobs) merge oriented turns, guard, paired comparisons.
-set -u
-cd /home/user/claude_playground/gencad
+set -euo pipefail
+cd "$(dirname "$0")/.."
 P=$1; O=$2; C=$3
 for s in real rich dc; do mkdir -p results/${P}_$s && hf buckets cp hf://buckets/mszarski/gencad-work/results/${P}_$s/revise.pkl results/${P}_$s/ >/dev/null; done
 python scripts/rich_iou.py --preds results/${P}_real/revise.pkl --out results/${P}_real/rich_iou.json --rows results/${P}_real/rich_rows.pkl 2>&1 | grep -E 'all:'

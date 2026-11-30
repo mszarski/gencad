@@ -50,8 +50,10 @@ def features(shape):
             loc = next((_num3(it.get(k)) for k in LOC_KEYS if _num3(it.get(k)) is not None), None)
             ax = it.get("axis")
             ax = _num3(ax) if not isinstance(ax, str) else np.eye(3)["xyz".index(ax)] if ax in ("x", "y", "z") else None
-            if loc is not None and ax is not None and np.linalg.norm(ax) > 0:   # position along the axis is ambiguous
-                ax = ax / np.linalg.norm(ax)                                    # (entry side): compare axis lines
+            # Only drop axial coordinate on through holes (whose entry vs exit side is arbitrary); blind holes & steps keep depth!
+            is_through = fam == "holes" and it.get("bottom") == "through"
+            if is_through and loc is not None and ax is not None and np.linalg.norm(ax) > 0:
+                ax = ax / np.linalg.norm(ax)
                 loc = loc - loc.dot(ax) * ax
             size = next((float(it[k]) for k in SIZE_KEYS if isinstance(it.get(k), (int, float))), None)
             L.append((loc, size))
@@ -69,7 +71,9 @@ def match(G, P, loc_tol, size_tol):
                 continue
             if g[1] is not None and p[1] is not None and abs(p[1] - g[1]) > size_tol * max(g[1], 1e-6):
                 continue
-            d = np.linalg.norm(g[0] - p[0]) if g[0] is not None and p[0] is not None else 0.0
+            if (g[0] is None) != (p[0] is None):
+                continue
+            d = float(np.linalg.norm(g[0] - p[0])) if g[0] is not None else 0.0
             if d <= loc_tol and d < bd:
                 best, bd = j, d
         if best is not None:

@@ -33,18 +33,23 @@ def axis_rotations():
 
 
 def icp(src, tree, dst, R0, iters=25):
-    """Rigid ICP of points src onto the cloud dst (KD-tree `tree`), from rotation R0. -> (R, t, mean distance)."""
-    R, t = R0.copy(), np.zeros(3)
+    """Similarity ICP of points src onto dst (KD-tree `tree`) from rotation R0, compensating AABB scale inflation."""
+    R, s, t, msrc = R0.copy(), 1.0, np.zeros(3), src.mean(0)
     for _ in range(iters):
-        p = src @ R.T + t
-        d, j = tree.query(p)
+        p = s * (src @ R.T) + t
+        _, j = tree.query(p)
         q = dst[j]
         mp, mq = p.mean(0), q.mean(0)
-        U, _, Vt = np.linalg.svd((p - mp).T @ (q - mq))
-        D = np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))])
+        pc, qc = p - mp, q - mq
+        U, S, Vt = np.linalg.svd(pc.T @ qc)
+        D = np.diag([1.0, 1.0, float(np.sign(np.linalg.det(Vt.T @ U.T)))])
         dR = Vt.T @ D @ U.T
-        R, t = dR @ R, dR @ (t - mp) + mq
-    d, _ = tree.query(src @ R.T + t)
+        denom = float((pc ** 2).sum())
+        ds = float(np.sum(S * np.diag(D)) / denom) if denom > 1e-12 else 1.0
+        R = dR @ R
+        s = float(np.clip(s * ds, 0.55, 1.85))
+        t = mq - s * (R @ msrc)
+    d, _ = tree.query(s * (src @ R.T) + t)
     return R, t, float(d.mean())
 
 
@@ -62,15 +67,35 @@ def work(args):
         return {"valid": False, "own": 0.0, "aligned": 0.0, "angle": 0.0}
     a, b = _fit(gt), _fit(p)
     own = float(min(iou(a, b), 1.0))
-    pa = trimesh.sample.sample_surface(mesh(a), 1500, seed=0)[0]
-    pb = trimesh.sample.sample_surface(mesh(b), 1500, seed=1)[0]
+    ma, mb = mesh(a), mesh(b)
+    pa = trimesh.sample.sample_surface(ma, 1500, seed=0)[0]
+    pb = trimesh.sample.sample_surface(mb, 1500, seed=1)[0]
     tree = cKDTree(pa)
-    best = min((icp(pb, tree, pa, R0) for R0 in axis_rotations()), key=lambda r: r[2])
-    R, t, _ = best
-    M = np.eye(4)
-    M[:3, :3], M[:3, 3] = R, t
+    coarse = sorted((icp(pb, tree, pa, R0, iters=15) for R0 in axis_rotations()), key=lambda r: r[2])[:3]
+    pb_sub = pb[:800]
+    best_R, best_cost = coarse[0][0], float("inf")
+    for R_init, t_init, _ in coarse:
+        init = np.eye(4)
+        init[:3, :3], init[:3, 3] = R_init, t_init
+        try:
+            M, _, cost = trimesh.registration.icp(
+                pb_sub, ma, initial=init, scale=True, reflection=False, max_iterations=100, threshold=1e-7
+            )
+            if float(cost) < best_cost:
+                best_cost, best_R = float(cost), M[:3, :3]
+        except Exception:  # noqa: BLE001
+            pass
+    # Project R onto exact SO(3), apply rigid BRepBuilderAPI_Transform (preserving analytic faces), then refit unit box
+    U, _, Vt = np.linalg.svd(best_R)
+    R = U @ np.diag([1.0, 1.0, float(np.linalg.det(U @ Vt))]) @ Vt
     try:
-        b2 = _fit(b.transformGeometry(cq.Matrix([list(r) for r in M[:3]])))
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+        from OCP.gp import gp_Trsf
+        T = gp_Trsf()
+        T.SetValues(float(R[0, 0]), float(R[0, 1]), float(R[0, 2]), 0.0,
+                    float(R[1, 0]), float(R[1, 1]), float(R[1, 2]), 0.0,
+                    float(R[2, 0]), float(R[2, 1]), float(R[2, 2]), 0.0)
+        b2 = _fit(cq.Shape.cast(BRepBuilderAPI_Transform(b.wrapped, T, True).Shape()))
         aligned = float(min(iou(a, b2), 1.0))
     except Exception:  # noqa: BLE001
         aligned = own

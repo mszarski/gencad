@@ -9,17 +9,23 @@ drawing → STEP tasks; 0.4 shape + 0.4 interface + 0.2 topology, rigid alignmen
 
 Each training program is built, exported to STEP, inserted into [SolidCraft](https://github.com/tangency-labs/solidcraft)
 (headless CLI), drawn with standard views (front / top / right / iso, first or third angle) on a random A4 / A3 / A2
-sheet, dimensioned from the B-rep, and exported as a ~2400 px PNG. Style v3 (current):
+sheet, dimensioned from the B-rep, and exported as a ~2800 px PNG cropped tightly to the views and notes. Style v4 (current):
+- `visible_hidden` dashed hidden lines + `tangent_edges: show` on orthographic views (revealing internal shells, pockets,
+  blind holes, counterbores, and fillet boundaries), and `shaded_visible` + `tangent_edges: show` on isometric views;
 - overall sizes measured between the part's true extremes (corners, or for round parts an edge-on circle or the
-  outlines of the end cylinders);
+  outlines of the end cylinders), with scale-relative tolerances for rescaled 10-500 mm parts;
 - levels of flat faces, every concentric diameter at a centre, hole positions from an edge (or centre-to-centre on
-  round parts), "4X Ø6.0" callouts for repeated holes, a few radii or an "ALL RADII r" note;
-- staggered dimension lines and labels so numbers do not collide; 0-2 decimals.
+  round parts), "4X Ø6.0" callouts with alternate-hole fallback if a radial leader is refused, a few radii or an
+  "ALL RADII r" note;
+- alternating-side staggered dimension offsets so parallel linear dimensions and radial labels do not collide, plus
+  connected-component border/title-block cropping so views fill the VLM's pixel budget.
 
 Every program is first rescaled to a random size (longest side 10-500 mm, log-uniform; `scripts/scale_program.py`
-scales length literals only and checks the result is exactly k times the original), so the printed numbers are the
-only way to get the size right. Training targets start with a read-out line, e.g.
-`# read: size 97.90 x 47.00 x 23.30; dia 5x 4.50; levels z 3.40; from edge x 63.65, y 23.50`, then the program.
+scales length literals and top-level dimension variables while preserving direction vectors and exponents, checking the
+result is k times the original), so the printed numbers are the only way to get the size right. Training targets start
+with a read-out line, e.g. `# read: size 97.90 x 47.00 x 23.30; dia 5x 4.50; levels z 3.40; from edge x 63.65, y 23.50`,
+then the program. At inference time (`infer.py --drawing ... --reader_model` or `scripts/eval_drawings.py --reader_model`),
+a base VLM with intact OCR can supply `# read: ...` directly to the CAD writer.
 
 ## What we learned
 

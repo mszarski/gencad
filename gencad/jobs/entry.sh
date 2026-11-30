@@ -23,11 +23,11 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 RAYON_NUM_THRE
 cp -r /code /app && cd /app
 if [[ "${LIGHT:-0}" == "1" ]]; then pip install -q pandas pyarrow numpy pebble; else pip install -q -r jobs/requirements-job.txt; fi
 if [[ "${OCC:-0}" == "1" ]]; then conda install -y -q -c conda-forge pythonocc-core=7.9.0; fi
-mkdir -p /work/data /work/ckpt /work/emb /work/results
+mkdir -p data /work/data /work/ckpt /work/emb /work/results
 rm -rf results && ln -s /work/results results
 ln -sfn /work/emb data/emb
 ln -sfn /work/ckpt data/ckpt
-rm -rf model/ckpt && ln -sfn /work/ckpt model/ckpt   # upstream inference_gencad.py looks here
+mkdir -p model && rm -rf model/ckpt && ln -sfn /work/ckpt model/ckpt   # upstream inference_gencad.py looks here
 for f in /work/data/*.json; do [[ -e "$f" ]] && cp -f "$f" data/; done
 
 # bucket FUSE is slow for 100k+ small files: unpack the archives this stage needs onto local disk
@@ -43,8 +43,10 @@ need_cq() {
   python -c "import cadquery; print('[cadquery]', cadquery.__version__)"
 }
 
-# vLLM: triton JIT-compiles kernels at engine start, so the image needs a C compiler
+# vLLM: triton JIT-compiles kernels at engine start, so the image needs a C compiler; disable FlashInfer JIT (no nvcc)
 need_vllm() {
+  export VLLM_USE_FLASHINFER_SAMPLER=0
+  pip install -q -U "brotli>=1.2" scipy
   python -c "import vllm" 2>/dev/null && return
   apt-get update -qq && apt-get install -y -qq gcc g++ >/dev/null
   if [[ "${VLLM_NIGHTLY:-0}" == "1" ]]; then   # models newer than the last vLLM release
@@ -56,11 +58,12 @@ need_vllm() {
 }
 
 first() { for p in "$@"; do [[ -e "$p" ]] && { echo "$p"; return; }; done; echo "${1}"; }
-CSR_CKPT=${CSR_CKPT:-$(first data/ckpt/ae_ckpt_epoch1000.pth $(ls data/ckpt/*ae*.pth 2>/dev/null))}
-CCIP_CKPT=${CCIP_CKPT:-$(first data/ckpt/ccip_sketch_ckpt_epoch300.pth $(ls data/ckpt/*ccip*.pth 2>/dev/null))}
-# the released CCIP/DP checkpoints come in sketch (Canny edges of renders) and image flavours; keep them paired
+shopt -s nullglob
+CSR_CKPT=${CSR_CKPT:-$(first data/ckpt/ae_ckpt_epoch1000.pth data/ckpt/*ae*.pth)}
+CCIP_CKPT=${CCIP_CKPT:-$(first data/ckpt/ccip_sketch_ckpt_epoch300.pth data/ckpt/*ccip*.pth)}
 if [[ "$CCIP_CKPT" == *sketch* ]]; then IMG_TYPE=${IMG_TYPE:-cad_sketch}; DP_KIND=sketch; else IMG_TYPE=${IMG_TYPE:-cad_image}; DP_KIND=image; fi
-DP_CKPT=${DP_CKPT:-$(shopt -s nullglob; first data/ckpt/${DP_KIND}_cond_diffusion*.pt data/ckpt/*diffusion*.pt none)}
+DP_CKPT=${DP_CKPT:-$(first data/ckpt/${DP_KIND}_cond_diffusion*.pt data/ckpt/*diffusion*.pt none)}
+shopt -u nullglob
 echo "[ckpt] CSR=$CSR_CKPT CCIP=$CCIP_CKPT DP=$DP_CKPT IMG_TYPE=$IMG_TYPE"
 
 case "$STAGE" in
@@ -134,8 +137,13 @@ case "$STAGE" in
 
   vlmcq)      # Qwen3-VL writing CadQuery, DeepCAD (converted) + CAD-Recode (train_vlm_cq.py); --predict for test preds
     need_cq
-    need cad_vec renders recode_renders_0 recode_renders_1 recode_renders_2 recode_renders_3
-    cp /work/data/deepcad_cq.parquet /work/data/cad_recode.parquet data/
+    if [[ "${NO_RECODE:-0}" == "1" ]]; then
+      need cad_vec renders
+      [[ -f /work/data/deepcad_cq.parquet ]] && cp /work/data/deepcad_cq.parquet data/
+    else
+      need cad_vec renders recode_renders_0 recode_renders_1 recode_renders_2 recode_renders_3
+      cp /work/data/deepcad_cq.parquet /work/data/cad_recode.parquet data/
+    fi
     if [[ "${RICH:-0}" == "1" ]]; then mkdir -p data/rich; for t in /work/data/rich/train_*.tar; do tar -xf "$t" -C data/rich; done; fi
     if [[ "${REV:-0}" == "1" ]]; then tar -xf /work/data/revision.tar -C data; fi
     if [[ "${REV_RICH:-0}" == "1" ]]; then tar -xf /work/data/rich_revision.tar -C data; fi
@@ -181,20 +189,30 @@ case "$STAGE" in
     python train_vlm_grpo.py --data data --name "$RUN" --init "${INIT:-results/vlm_rft_v1/model}" ${STEPS:+--steps $STEPS} "$@" ;;
 
   revise)     # build-inspect-fix inference (scripts/revise_vllm.py) -> results/$RUN/revise.pkl; INIT = model dir
-    need renders
-    if [[ "${RICH_TEST:-0}" == "1" ]]; then mkdir -p data/rich; for t in /work/data/rich/test*.tar; do tar -xf "$t" -C data/rich; done; fi
+    UARGS=()
+    if [[ "${RICH_TEST:-0}" == "1" ]]; then
+      mkdir -p data/rich; for t in /work/data/rich/test*.tar; do tar -xf "$t" -C data/rich; done
+    else
+      need renders
+      UARGS=(--uids_from results/baselines_vlm_final/preds.pkl)
+    fi
     need_cq
     need_vllm
     pip install -q quiddity
     python scripts/revise_vllm.py --data data --model "${INIT:?set INIT=<model dir>}" \
-        --uids_from results/baselines_vlm_final/preds.pkl --out "results/$RUN/revise.pkl" "$@" ;;
+        "${UARGS[@]}" --out "results/$RUN/revise.pkl" "$@" ;;
 
   vllmpred)   # greedy test predictions with vLLM (scripts/predict_vllm.py) -> results/$RUN/preds.pkl; INIT = model dir
-    need renders            # RICH_TEST=1: also unpack the rich test shards (pass --rich data/rich/test --out ...)
-    if [[ "${RICH_TEST:-0}" == "1" ]]; then mkdir -p data/rich; for t in /work/data/rich/test*.tar; do tar -xf "$t" -C data/rich; done; fi
+    UARGS=()
+    if [[ "${RICH_TEST:-0}" == "1" ]]; then
+      mkdir -p data/rich; for t in /work/data/rich/test*.tar; do tar -xf "$t" -C data/rich; done
+    else
+      need renders
+      UARGS=(--uids_from results/baselines_vlm_final/preds.pkl)
+    fi
     need_vllm
     python scripts/predict_vllm.py --data data --model "${INIT:?set INIT=<model dir>}" \
-        --uids_from results/baselines_vlm_final/preds.pkl --out "results/$RUN/preds.pkl" "$@" ;;
+        "${UARGS[@]}" --out "results/$RUN/preds.pkl" "$@" ;;
 
   revdata)    # revision-turn training data from sample_rft chunks (scripts/build_revision.py) -> /work/data/revision.tar
     need_cq
@@ -289,7 +307,7 @@ case "$STAGE" in
     need_cq     # DRAW / DRAWDIR: held-out drawings; BLEND_PARTS: optional tensor-name filter (e.g. "visual")
     need_vllm
     for d in ${DRAW:-draw3_val}; do tar -xf "/work/data/$d.tar" -C data; done
-    [[ -d data/cgb_sheets ]] || cp -r /work/data/cgb_sheets data/
+    [[ -d data/cgb_sheets || ! -d /work/data/cgb_sheets ]] || cp -r /work/data/cgb_sheets data/
     MODELS=()
     for al in ${ALPHAS:-0.2 0.4}; do
       out="results/$RUN/a$al/model"
@@ -307,8 +325,9 @@ case "$STAGE" in
   dimprobe)   # zero-shot dimension-reading probe of base VLMs on drawings (scripts/probe_dims.py)
     need_vllm     # DRAW = drawing tars to unpack, DRAWDIR = which one to probe (default: the snapshot's data/dimprobe)
     for d in ${DRAW:-}; do tar -xf "/work/data/$d.tar" -C data; done
-    [[ -d data/cgb_sheets ]] || cp -r /work/data/cgb_sheets data/
-    python scripts/probe_dims.py --data "data/${DRAWDIR:-dimprobe}" --extra data/cgb_sheets --out "results/$RUN/probe.json" "$@" ;;
+    [[ -d data/cgb_sheets || ! -d /work/data/cgb_sheets ]] || cp -r /work/data/cgb_sheets data/
+    python scripts/probe_dims.py --data "data/${DRAWDIR:-dimprobe}" --extra data/cgb_sheets \
+        ${CROP:+--crop} --out "results/$RUN/probe.json" "$@" ;;
 
   richiou)    # score a rich/real preds file (scripts/rich_iou.py) -> results/$RUN/rich_{iou.json,rows.pkl}
     need_cq     # REAL=1 unpacks the real training parts (GT STEP files), RICH_TEST=1 the test shards
@@ -373,17 +392,18 @@ case "$STAGE" in
     need_cq
     need_vllm
     for d in ${DRAW:-draw_val}; do tar -xf "/work/data/$d.tar" -C data; done
-    [[ -d data/cgb_sheets ]] || cp -r /work/data/cgb_sheets data/
-    python scripts/eval_drawings.py --model "${INIT:?set INIT=<model dir>}" --drawings "data/${DRAWDIR:-draw_val}" --extra data/cgb_sheets \
+    [[ -d data/cgb_sheets || ! -d /work/data/cgb_sheets ]] || cp -r /work/data/cgb_sheets data/
+    python scripts/eval_drawings.py --model "${INIT:?set INIT=<model dir>}" ${READER:+--reader_model "$READER"} \
+        ${CROP:+--crop} --drawings "data/${DRAWDIR:-draw_val}" --extra data/cgb_sheets \
         --out "results/$RUN/draweval.json" "$@" ;;
 
   drawbon)    # best-of-N on drawings with a consensus picker (scripts/bon_drawings.py); INIT = model; DRAW = tars; DRAWDIR
     need_cq
     need_vllm
     for d in ${DRAW:-draw_val}; do tar -xf "/work/data/$d.tar" -C data; done
-    [[ -d data/cgb_sheets ]] || cp -r /work/data/cgb_sheets data/
-    python scripts/bon_drawings.py --model "${INIT:?set INIT=<model dir>}" --drawings "data/${DRAWDIR:-draw_val}" \
-        --extra data/cgb_sheets --out "results/$RUN/bon.json" "$@" ;;
+    [[ -d data/cgb_sheets || ! -d /work/data/cgb_sheets ]] || cp -r /work/data/cgb_sheets data/
+    python scripts/bon_drawings.py --model "${INIT:?set INIT=<model dir>}" ${CROP:+--crop} \
+        --drawings "data/${DRAWDIR:-draw_val}" --extra data/cgb_sheets --out "results/$RUN/bon.json" "$@" ;;
 
   orient)     # orientation search on saved predictions (scripts/orient_fix.py) + scoring -> results/$RUN/orient*.{pkl,json}
     need_cq     # RICH_TEST=1: rich/real test parts (scored by rich_iou.py); else DeepCAD test (cq_iou.py)

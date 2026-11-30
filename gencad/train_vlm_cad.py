@@ -197,16 +197,23 @@ def main():
         vlm.model.train()
 
     def save(step):
+        from mm.vlm_cad import save_config
         sd = {k: v.to(torch.bfloat16) for k, v in vlm.model.state_dict().items()}
         vlm.model.save_pretrained(os.path.join(out, "model"), state_dict=sd, safe_serialization=True)
         vlm.processor.save_pretrained(os.path.join(out, "model"))
+        save_config(os.path.join(out, "model"))
         with open(os.path.join(out, "model", "step.json"), "w") as f:
             json.dump({"step": step, "args": vars(a)}, f)
+
+    def _seed_worker(_):
+        s = torch.initial_seed() % 2**32
+        np.random.seed(s)
+        random.seed(s)
 
     ds = Samples(train, texts, img_dir, img_ids, text_index, a.levels, mode_p, fixed_cameras=a.images == "renders")
     loader = DataLoader(ds, batch_size=a.bs, shuffle=True, num_workers=a.workers, drop_last=True,
                         collate_fn=Collate(vlm.processor), pin_memory=True, persistent_workers=a.workers > 0,
-                        worker_init_fn=lambda w: np.random.seed(torch.initial_seed() % 2**32))
+                        worker_init_fn=_seed_worker)
     vlm.model.train()
     step, micro, t0, acc_loss = 0, 0, time.time(), 0.0
     while step < a.steps:

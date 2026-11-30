@@ -58,19 +58,19 @@ r=w0.sketch().segment((-100,-60),(100,-60)).segment((100,60)).segment((-100,60))
 ```"""
 
 
-def grid_png(stem, mode):
+def grid_png(stem, mode, grid_side=896):
     from PIL import Image
     from mm.vlm_cad import compose_views
     n = 4 if mode.startswith("view4") else 1
     ims = [Image.open(f"{stem}_{k}.png").convert("RGB") for k in range(n)]
     buf = io.BytesIO()
-    compose_views(ims).save(buf, format="PNG")
+    compose_views(ims, grid_side=grid_side).save(buf, format="PNG")
     return base64.standard_b64encode(buf.getvalue()).decode()
 
 
-def request(stem, mode, prompt, effort, rich=False):
+def request(stem, mode, prompt, effort, rich=False, grid_side=896):
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                            "data": grid_png(stem, mode)}}]
+                                            "data": grid_png(stem, mode, grid_side=grid_side)}}]
     text = (VIEWS if mode.startswith("view4") else VIEW1) + "\n\n"
     if prompt:
         text += f"The designer's description of the part:\n{prompt}\n\n"
@@ -80,7 +80,7 @@ def request(stem, mode, prompt, effort, rich=False):
 
 
 def extract_code(text):
-    m = re.findall(r"```(?:python)?\s*\n(.*?)```", text, flags=re.S)
+    m = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.S | re.I)
     return (m[-1] if m else text).strip() or None
 
 
@@ -121,14 +121,15 @@ def submit(a):
                 continue
             reqs.append(Request(custom_id=f"{i}_{mode.replace('+', '-')}",   # API allows [a-zA-Z0-9_-] only
                                 params=MessageCreateParamsNonStreaming(**request(stems[i], mode, prompt, a.effort,
-                                                                                 bool(a.rich)))))
+                                                                                 bool(a.rich), a.grid_side))))
     client = anthropic.Anthropic()
-    batch = client.messages.batches.create(requests=reqs)
+    chunk = getattr(a, "chunk", 3500)
+    ids = [client.messages.batches.create(requests=reqs[s0:s0 + chunk]).id for s0 in range(0, len(reqs), chunk)]
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "batch.json"), "w") as f:
-        json.dump({"batch_id": batch.id, "uids": uids, "dup": list(map(bool, dup)), "modes": a.modes,
-                   "n_requests": len(reqs), "model": MODEL, "effort": a.effort, **extra}, f)
-    print(f"[claude] submitted batch {batch.id}: {len(reqs)} requests ({len(uids)} uids x {a.modes})")
+        json.dump({"batch_id": ids[0], "batch_ids": ids, "uids": uids, "dup": list(map(bool, dup)), "modes": a.modes,
+                   "n_requests": len(reqs), "model": MODEL, "effort": a.effort, "grid_side": a.grid_side, **extra}, f)
+    print(f"[claude] submitted batches {ids}: {len(reqs)} requests ({len(uids)} uids x {a.modes})")
 
 
 def collect(a):
@@ -148,6 +149,7 @@ def collect(a):
         return
     n = len(meta["uids"])
     preds = {m: [None] * n for m in meta["modes"]}
+    failed = {}
     usage = {"input_tokens": 0, "output_tokens": 0}
     status = {}
     for r in (r for i in ids for r in client.messages.batches.results(i)):
@@ -155,17 +157,22 @@ def collect(a):
         mode = {m.replace("+", "-"): m for m in meta["modes"]}[mode]
         status[r.result.type] = status.get(r.result.type, 0) + 1
         if r.result.type != "succeeded":
+            failed[f"{i}_{mode}"] = r.result.type
             continue
         msg = r.result.message
         usage["input_tokens"] += msg.usage.input_tokens
         usage["output_tokens"] += msg.usage.output_tokens
         if msg.stop_reason == "refusal":
+            failed[f"{i}_{mode}"] = "refusal"
             continue
         text = "".join(blk.text for blk in msg.content if blk.type == "text")
         preds[mode][int(i)] = extract_code(text)
+    if failed:
+        print(f"[claude] WARNING: {len(failed)} non-succeeded items (not model errors): {status}", flush=True)
     with open(os.path.join(a.out, "preds.pkl"), "wb") as f:
         pickle.dump({"uids": meta["uids"], "dup": meta["dup"], "kind": "cadquery",
                      **{k: meta[k] for k in ("family", "gt_code", "stems") if k in meta},
+                     "api_failed": failed,
                      "preds": {f"claude:{m}": v for m, v in preds.items()}}, f)
     # batch price: half of $4 / $20 per MTok for claude-opus-5-5
     cost = usage["input_tokens"] * 2e-6 + usage["output_tokens"] * 10e-6
@@ -239,6 +246,8 @@ def main():
     s.add_argument("--exclude_batch", nargs="*", default=None, help="batch.json files whose uids to skip")
     s.add_argument("--n", type=int, default=2000)
     s.add_argument("--modes", nargs="*", default=["view4", "view1", "view1+expert"])
+    s.add_argument("--grid_side", type=int, default=896)
+    s.add_argument("--chunk", type=int, default=3500)
     s.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     s.add_argument("--out", default="results/claude_baseline")
     c = sub.add_parser("collect")
@@ -247,6 +256,7 @@ def main():
     t = sub.add_parser("retry")
     t.add_argument("--src", required=True, help="a scored --rich run (preds.pkl + rich_rows.pkl)")
     t.add_argument("--below", type=float, default=0.8)
+    t.add_argument("--grid_side", type=int, default=896)
     t.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     t.add_argument("--chunk", type=int, default=2500)
     t.add_argument("--out", required=True)
