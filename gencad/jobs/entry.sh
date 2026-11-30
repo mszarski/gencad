@@ -136,11 +136,14 @@ case "$STAGE" in
     python train_vlm_cad.py --emb_dir data/emb --data data --name "$RUN" --steps ${STEPS:-15000} "$@" ;;
 
   vlmcq)      # Qwen3-VL writing CadQuery, DeepCAD (converted) + CAD-Recode (train_vlm_cq.py); --predict for test preds
-    need_cq
-    if [[ "${NO_RECODE:-0}" == "1" ]]; then
+    if [[ "${DRAW_ONLY:-0}" == "1" ]]; then
+      echo "[data] DRAW_ONLY=1: skipping render tars"
+    elif [[ "${NO_RECODE:-0}" == "1" ]]; then
+      need_cq
       need cad_vec renders
       [[ -f /work/data/deepcad_cq.parquet ]] && cp /work/data/deepcad_cq.parquet data/
     else
+      need_cq
       need cad_vec renders recode_renders_0 recode_renders_1 recode_renders_2 recode_renders_3
       cp /work/data/deepcad_cq.parquet /work/data/cad_recode.parquet data/
     fi
@@ -152,7 +155,8 @@ case "$STAGE" in
     if [[ "${SELF:-0}" == "1" ]]; then tar -xf /work/data/self_real.tar -C data; fi           # scripts/build_self_targets.py
     if [[ "${FEAT:-0}" == "1" ]]; then tar -xf /work/data/feat_edits.tar -C data; fi          # scripts/build_feature_edits.py
     for d in ${DRAW:-}; do tar -xf "/work/data/$d.tar" -C data; done                            # scripts/make_drawing.py
-    pip install -q -U "brotli>=1.2"   # the image's brotli breaks Hub downloads of base models (httpx2 decoder kwargs)
+    [[ -n "${VAL_DRAW:-}" ]] && tar -xf "/work/data/$VAL_DRAW.tar" -C data
+    pip install -q -U "brotli>=1.2" scipy   # image's brotli breaks Hub downloads of base models
     export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # long multi-image batches fragment memory (4B OOM)
     if [[ "${RAND:-0}" == "1" ]]; then mkdir -p data/rich; for t in /work/data/rich/real_rand_*.tar; do tar -xf "$t" -C data/rich; done; fi
     python train_vlm_cq.py --data data --name "$RUN" --steps ${STEPS:-30000} "$@" ;;
@@ -402,8 +406,9 @@ case "$STAGE" in
     need_vllm
     for d in ${DRAW:-draw_val}; do tar -xf "/work/data/$d.tar" -C data; done
     [[ -d data/cgb_sheets || ! -d /work/data/cgb_sheets ]] || cp -r /work/data/cgb_sheets data/
-    python scripts/bon_drawings.py --model "${INIT:?set INIT=<model dir>}" ${CROP:+--crop} \
-        --drawings "data/${DRAWDIR:-draw_val}" --extra data/cgb_sheets --out "results/$RUN/bon.json" "$@" ;;
+    python scripts/bon_drawings.py --model "${INIT:?set INIT=<model dir>}" ${READER:+--reader_model "$READER"} \
+        ${CROP:+--crop} --drawings "data/${DRAWDIR:-draw_val}" --extra data/cgb_sheets \
+        --out "results/$RUN/bon.json" "$@" ;;
 
   orient)     # orientation search on saved predictions (scripts/orient_fix.py) + scoring -> results/$RUN/orient*.{pkl,json}
     need_cq     # RICH_TEST=1: rich/real test parts (scored by rich_iou.py); else DeepCAD test (cq_iou.py)

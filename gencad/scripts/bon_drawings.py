@@ -68,20 +68,25 @@ def pick(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--reader_model", default=None,
+                    help="optional fine-tuned or base VLM to read sheet dimensions into '# read: ...'")
     ap.add_argument("--drawings", required=True)
     ap.add_argument("--extra", default=None)
     ap.add_argument("--n", type=int, default=8)
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--max_new_tokens", type=int, default=1536)
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--crop", action="store_true", help="crop empty white margin before resizing")
+    ap.add_argument("--crop", action="store_true", help="crop empty white margin for the CAD writer")
+    ap.add_argument("--reader_crop", action="store_true", default=True,
+                    help="crop empty white margin for --reader_model (default: True)")
+    ap.add_argument("--no_reader_crop", dest="reader_crop", action="store_false")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
     import pandas as pd
     from transformers import AutoProcessor
     from vllm import LLM, SamplingParams
-    from mm.vlm_cad import DRAWING_PROMPT, _messages, configure, load_drawing, vllm_mm_kwargs
+    from mm.vlm_cad import DRAWING_PROMPT, _messages, configure, load_drawing, run_reader_subprocess, vllm_mm_kwargs
     import mm.vlm_cad as V
     configure(a.model)
     side = V.DRAWING_SIDE or 2048
@@ -90,20 +95,24 @@ def main():
     if a.extra and os.path.isdir(a.extra):
         items += [("x_" + os.path.splitext(f)[0], os.path.join(a.extra, f), None) for f in sorted(os.listdir(a.extra))
                   if f.endswith(".png")]
+    pre = (run_reader_subprocess(a.reader_model, [p for _, p, _ in items], side=side, crop=a.reader_crop)
+           if a.reader_model else [""] * len(items))
     proc = AutoProcessor.from_pretrained(a.model)
     stop = [proc.tokenizer.convert_tokens_to_ids("<|im_end|>"), proc.tokenizer.eos_token_id]
     text = proc.apply_chat_template(_messages(object(), DRAWING_PROMPT), tokenize=False, add_generation_prompt=True)
     llm = LLM(model=a.model, dtype="bfloat16", max_model_len=8192, limit_mm_per_prompt={"image": 1},
               mm_processor_kwargs=vllm_mm_kwargs(side), gpu_memory_utilization=0.85, generation_config="vllm", seed=0)
-    reqs = [{"prompt": text, "multi_modal_data": {"image": load_drawing(p, side, crop=a.crop)}} for _, p, _ in items]
+    reqs = [{"prompt": text + pf, "multi_modal_data": {"image": load_drawing(p, side, crop=a.crop)}}
+            for (_, p, _), pf in zip(items, pre)]
     greedy = llm.generate(reqs, SamplingParams(temperature=0.0, max_tokens=a.max_new_tokens, stop_token_ids=stop),
                           use_tqdm=False)
     if a.n > 1:
         samp = llm.generate(reqs, SamplingParams(temperature=a.temperature, n=a.n - 1, max_tokens=a.max_new_tokens,
                                                  stop_token_ids=stop), use_tqdm=False)
-        cands = [[g.outputs[0].text.strip()] + [o.text.strip() for o in s.outputs] for g, s in zip(greedy, samp)]
+        cands = [[(pf + g.outputs[0].text).strip()] + [(pf + o.text).strip() for o in s.outputs]
+                 for g, s, pf in zip(greedy, samp, pre)]
     else:
-        cands = [[g.outputs[0].text.strip()] for g in greedy]
+        cands = [[(pf + g.outputs[0].text).strip()] for g, pf in zip(greedy, pre)]
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     pickle.dump({"items": [(u, p) for u, p, _ in items], "cands": cands},
                 open(os.path.splitext(a.out)[0] + "_cands.pkl", "wb"))

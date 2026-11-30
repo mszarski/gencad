@@ -25,7 +25,8 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-from mm.vlm_cad import DRAWING_PROMPT, VLMCad, dims_readout, compose_views, load_drawing, revision_text, save_config
+from mm.vlm_cad import (DRAWING_PROMPT, READOUT_ONLY_PROMPT, VLMCad, compose_views, dims_readout, load_drawing,
+                        normalize_readout_line, revision_text, save_config)
 from train_vlm_cad import Collate, load_views
 
 IMAGE_MODES = ("view1", "view4")
@@ -50,11 +51,14 @@ class Samples(Dataset):
             if rev["attempt_stem"]:
                 image = [image, compose_views([load_views("", rev["attempt_stem"], [v])[0] for v in views])]
             return image, revision_text(prompt, rev["attempt"], rev["error"], rev.get("features")), code
-        if len(self.items[i]) > 3 and isinstance(self.items[i][3], dict):   # engineering drawing -> program in mm
+        if len(self.items[i]) > 3 and isinstance(self.items[i][3], dict):   # engineering drawing -> program or #read
             d = self.items[i][3]
+            do_crop = random.random() < d.get("crop_p", 0.0)
+            if d.get("readout_only"):
+                return load_drawing(d["drawing"], d["side"], crop=do_crop), READOUT_ONLY_PROMPT, d["readout"]
             if d.get("readout"):                      # read the sheet first, then write the program
                 code = d["readout"] + "\n" + code
-            return load_drawing(d["drawing"], d["side"]), DRAWING_PROMPT, code
+            return load_drawing(d["drawing"], d["side"], crop=do_crop), DRAWING_PROMPT, code
         if len(self.items[i]) > 3:
             views, prompt = self.items[i][3]
             return compose_views([load_views("", stem, [v])[0] for v in views]), prompt, code
@@ -177,6 +181,11 @@ def main():
     ap.add_argument("--drawing_side", type=int, default=2048, help="longest side of drawing inputs in px")
     ap.add_argument("--readout", action="store_true", help="drawing targets start with a '# read: ...' line listing "
                     "the sheet's dimensions (needs drawings.parquet with a decimals column)")
+    ap.add_argument("--readout_only", action="store_true",
+                    help="train a dedicated drawing-dimension reader: input sheet -> single '# read: ...' line only")
+    ap.add_argument("--val_drawings", default=None, help="validation drawings dir (drawings.parquet + PNGs) for readout eval")
+    ap.add_argument("--crop_drawings_p", type=float, default=None,
+                    help="probability of cropping drawing borders during training (default: 0.8 for --readout_only, else 0.0)")
     ap.add_argument("--rft", default=None, help="rejection-sampling targets (scripts/build_rft.py parquet)")
     ap.add_argument("--rft_p", type=float, default=0.5, help="share of samples drawn from --rft (rest as before)")
     ap.add_argument("--levels", nargs="*", default=["abstract", "beginner", "intermediate", "expert", "description"])
@@ -203,6 +212,12 @@ def main():
     ap.add_argument("--predict_prefix", default="vlm_cq", help="method name prefix in the predictions file")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
+    if a.readout_only:
+        a.readout = True
+        if a.drawing_p <= 0:
+            a.drawing_p = 1.0
+    if a.crop_drawings_p is None:
+        a.crop_drawings_p = 0.8 if a.readout_only else 0.0
     torch.manual_seed(0)
     random.seed(0)
     np.random.seed(0)
@@ -282,16 +297,39 @@ def main():
         tp = tp[tp.code.str.len() <= a.rich_max_chars]
         items_teacher = [(st, c, None) for st, c in zip(tp.stem, tp.code)]
         print(f"[data] teacher targets {len(items_teacher)} from {a.teacher}, share {a.teacher_p}", flush=True)
-    items_draw = []
+    items_draw, w_draw_raw = [], []
+    draw_groups = []
     for d in a.drawings:
         dp = pd.read_parquet(os.path.join(d, "drawings.parquet"))
-        dp = dp[dp.code.str.len() <= a.rich_max_chars]
+        if not a.readout_only:
+            dp = dp[dp.code.str.len() <= a.rich_max_chars]
         ro = ([dims_readout(x, int(k)) for x, k in zip(dp.dims, dp.decimals)] if a.readout and "decimals" in dp
               else [None] * len(dp))
-        items_draw += [(None, c, None, {"drawing": os.path.join(d, f), "side": a.drawing_side, "readout": r})
-                       for c, f, r in zip(dp.code, dp.png, ro)]
+        bn = os.path.basename(os.path.normpath(d)).lower()
+        grp = "real" if "real" in bn else ("gen" if "gen" in bn else "recode")
+        chunk = [(None, c, None, {"drawing": os.path.join(d, f), "side": a.drawing_side, "readout": r,
+                                  "readout_only": a.readout_only, "crop_p": a.crop_drawings_p})
+                 for c, f, r in zip(dp.code, dp.png, ro) if (not a.readout_only or r)]
+        items_draw += chunk
+        draw_groups += [grp] * len(chunk)
     if items_draw:
-        print(f"[data] drawings {len(items_draw)} from {a.drawings}, share {a.drawing_p}", flush=True)
+        if a.readout_only:
+            target_sh = {"recode": 0.35, "gen": 0.40, "real": 0.25}
+            cnts = {g: draw_groups.count(g) for g in ("recode", "gen", "real")}
+            active = {g: target_sh[g] for g, n in cnts.items() if n > 0}
+            tot_sh = sum(active.values()) or 1.0
+            w_draw_raw = [active[g] / tot_sh / cnts[g] for g in draw_groups]
+            print(f"[data] readout_only drawings {len(items_draw)} ({cnts}) from {a.drawings}", flush=True)
+        else:
+            w_draw_raw = [1.0 / len(items_draw)] * len(items_draw)
+            print(f"[data] drawings {len(items_draw)} from {a.drawings}, share {a.drawing_p}", flush=True)
+
+    val_draw_items = []
+    if a.val_drawings and os.path.exists(os.path.join(a.val_drawings, "drawings.parquet")):
+        vdp = pd.read_parquet(os.path.join(a.val_drawings, "drawings.parquet")).head(a.eval_n)
+        val_draw_items = [(os.path.join(a.val_drawings, f), dims_readout(x, int(k)))
+                          for f, x, k in zip(vdp.png, vdp.dims, vdp.decimals)]
+        print(f"[data] val_drawings {len(val_draw_items)} from {a.val_drawings}", flush=True)
     items_rev, w_rev = [], []
     if a.revision:
         rv = pd.concat([pd.read_parquet(os.path.join(d, "revision.parquet")).assign(root=d) for d in a.revision],
@@ -340,7 +378,7 @@ def main():
                         np.full(len(items_rich), p_rich / max(len(items_rich), 1)),
                         np.full(len(items_teacher), p_teacher / max(len(items_teacher), 1)),
                         p_rev * np.asarray(w_rev, float),
-                        np.full(len(items_draw), p_draw / max(len(items_draw), 1))])
+                        p_draw * np.asarray(w_draw_raw, float)])
     if w.sum() <= 0:
         w = np.ones(len(items), dtype=float)
     w = w / w.sum()
@@ -369,6 +407,75 @@ def main():
         opt, lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / a.steps))))
     amp = a.device.startswith("cuda")
     log = open(os.path.join(out, "log.jsonl"), "a")
+    best_ro = [-1.0]
+
+    def _ro_nums(s):
+        import re
+        return [float(m) for m in re.findall(r"(?<![0-9.])\d+(?:\.\d+)?(?![0-9.xX])", s)]
+
+    def _ro_size_str(s):
+        for seg in s.replace("# read:", "").split(";"):
+            seg = seg.strip()
+            if seg.startswith("size "):
+                return seg[5:].strip()
+        return ""
+
+    def evaluate_readout(step):
+        if not val_draw_items:
+            return None
+        if amp:
+            torch.cuda.empty_cache()
+        vlm.model.eval()
+        vlm.model.gradient_checkpointing_disable()
+        vlm.model.config.use_cache = True
+        t0 = time.time()
+        preds = []
+        vbs = 8
+        for s in range(0, len(val_draw_items), vbs):
+            chunk = val_draw_items[s: s + vbs]
+            ims = [load_drawing(p, a.drawing_side, crop=True) for p, _ in chunk]
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                _, txts = vlm.generate(ims, [READOUT_ONLY_PROMPT] * len(ims), max_new_tokens=192, parse_deepcad=False)
+            preds.extend(normalize_readout_line(t) for t in txts)
+        f1s, precs, recs, exact_ln, size_ex = [], [], [], [], []
+        for pr, (_, gt) in zip(preds, val_draw_items):
+            exact_ln.append(float(pr == gt))
+            size_ex.append(float(bool(_ro_size_str(gt)) and _ro_size_str(pr) == _ro_size_str(gt)))
+            gn, pn = _ro_nums(gt), _ro_nums(pr)
+            used = [False] * len(pn)
+            hit = 0
+            for g in gn:
+                for j, p in enumerate(pn):
+                    if not used[j] and abs(p - g) <= max(0.01 * abs(g), 0.05):
+                        used[j] = True
+                        hit += 1
+                        break
+            rc = hit / max(len(gn), 1)
+            pc = hit / max(len(pn), 1)
+            recs.append(rc)
+            precs.append(pc)
+            f1s.append(2 * pc * rc / max(pc + rc, 1e-9))
+        sc = 0.6 * float(np.mean(size_ex)) + 0.4 * float(np.mean(f1s))
+        is_best = sc >= best_ro[0]
+        if is_best:
+            best_ro[0] = sc
+        rec = {"step": step, "read_f1": round(100 * float(np.mean(f1s)), 2),
+               "read_recall": round(100 * float(np.mean(recs)), 2),
+               "read_prec": round(100 * float(np.mean(precs)), 2),
+               "size_exact": round(100 * float(np.mean(size_ex)), 2),
+               "exact_line": round(100 * float(np.mean(exact_ln)), 2),
+               "best": is_best, "eval_sec": round(time.time() - t0, 1)}
+        print(json.dumps(rec), flush=True)
+        log.write(json.dumps(rec) + "\n")
+        log.flush()
+        with open(os.path.join(out, f"val_readout_{step}.json"), "w") as f:
+            json.dump([{"gt": gt, "pred": pr} for pr, (_, gt) in zip(preds[:25], val_draw_items[:25])], f, indent=1)
+        vlm.model.config.use_cache = False
+        vlm.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        vlm.model.train()
+        if amp:
+            torch.cuda.empty_cache()
+        return is_best
 
     def evaluate(step):
         if not val_uids:
@@ -395,7 +502,7 @@ def main():
         sd = {k: v.to(torch.bfloat16) for k, v in vlm.model.state_dict().items()}
         vlm.model.save_pretrained(os.path.join(out, "model"), state_dict=sd, safe_serialization=True)
         vlm.processor.save_pretrained(os.path.join(out, "model"))
-        save_config(os.path.join(out, "model"))
+        save_config(os.path.join(out, "model"), extra={"readout_only": True} if a.readout_only else None)
         with open(os.path.join(out, "model", "step.json"), "w") as f:
             json.dump({"step": step, "args": vars(a)}, f)
 
@@ -433,8 +540,13 @@ def main():
             log.write(json.dumps(rec) + "\n")
             acc_loss = 0.0
         if step % a.eval_every == 0 or step == a.steps:
-            save(step)
-            evaluate(step)
+            if a.readout_only and val_draw_items:
+                if evaluate_readout(step):
+                    save(step)
+            else:
+                save(step)
+                evaluate(step)
+                evaluate_readout(step)
         if step >= a.steps:
             break
     print(f"[done] {out}/model", flush=True)

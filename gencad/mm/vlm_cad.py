@@ -17,6 +17,8 @@ GRID_SIDE = SIDE                      # side of the 2-4 view grid; 2 * SIDE keep
 DRAWING_SIDE = 0                      # longest side of an engineering-drawing input (0 = no drawings); its pixel budget
 DRAWING_PROMPT = ("Write the CadQuery program for the part in this engineering drawing, with its real dimensions in "
                   "millimetres.")
+READOUT_ONLY_PROMPT = ("Read every printed dimension and note on this engineering drawing and write the single "
+                       "'# read: ...' summary line in millimetres.")
 
 _DEEPCAD_TABLES = None
 
@@ -53,11 +55,28 @@ def configure(path=None, grid_side=None, drawing_side=None):
     return GRID_SIDE
 
 
-def save_config(path):
+def save_config(path, extra=None):
     import json
     import os
+    cfg = {"grid_side": GRID_SIDE, "drawing_side": DRAWING_SIDE}
+    if extra:
+        cfg.update(extra)
     with open(os.path.join(path, CFG_FILE), "w") as f:
-        json.dump({"grid_side": GRID_SIDE, "drawing_side": DRAWING_SIDE}, f)
+        json.dump(cfg, f)
+
+
+def is_readout_only_model(path: str | None) -> bool:
+    import json
+    import os
+    if not path:
+        return False
+    f = os.path.join(path, CFG_FILE)
+    if not os.path.exists(f):
+        return False
+    try:
+        return bool(json.load(open(f)).get("readout_only"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def program_to_text(vec) -> str:
@@ -346,3 +365,56 @@ def load_drawing(path, side=None, crop=False):
     if k < 1:
         im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
     return im
+
+
+def normalize_readout_line(raw: str) -> str:
+    """Clean a fine-tuned '# read: ...' model output into a single canonical '# read: ...' line."""
+    for ln in (raw or "").splitlines():
+        s = ln.strip().strip("`")
+        if not s:
+            continue
+        if s.startswith("# read:"):
+            return s
+        if s.startswith("read:"):
+            return "# " + s
+    first = (raw or "").strip().splitlines()[0].strip() if (raw or "").strip() else ""
+    return f"# read: {first}" if first else "# read:"
+
+
+def run_reader_subprocess(reader_model: str, paths: list[str], side: int = 2048, crop: bool = True) -> list[str]:
+    """Run `reader_model` (either a fine-tuned `# read:` reader or a zero-shot base VLM) in an isolated child process
+    so vLLM V1 EngineCore frees 100 % of GPU memory before loading the CAD builder. Returns `['# read: ...\\n', ...]`."""
+    import os
+    import pickle
+    import subprocess
+    import sys
+    import tempfile
+    with tempfile.TemporaryDirectory() as rtmp:
+        in_pkl = os.path.join(rtmp, "items.pkl")
+        out_pkl = os.path.join(rtmp, "pre.pkl")
+        pickle.dump(paths, open(in_pkl, "wb"))
+        helper = (
+            "import os, pickle, sys; "
+            "os.environ.setdefault('VLLM_USE_FLASHINFER_SAMPLER', '0'); "
+            "from transformers import AutoProcessor; from vllm import LLM, SamplingParams; "
+            "from mm.vlm_cad import READOUT_ONLY_PROMPT, _messages, is_readout_only_model, load_drawing, "
+            "normalize_readout_line, vllm_mm_kwargs; "
+            "from infer import READER_PROMPT, parse_reader_to_readout; "
+            "model, side, crop, inp, outp = sys.argv[1], int(sys.argv[2]), sys.argv[3] == '1', sys.argv[4], sys.argv[5]; "
+            "paths = pickle.load(open(inp, 'rb')); "
+            "ro_mode = is_readout_only_model(model); "
+            "prompt = READOUT_ONLY_PROMPT if ro_mode else READER_PROMPT; "
+            "proc = AutoProcessor.from_pretrained(model); "
+            "stop = [proc.tokenizer.convert_tokens_to_ids('<|im_end|>'), proc.tokenizer.eos_token_id]; "
+            "txt = proc.apply_chat_template(_messages(object(), prompt), tokenize=False, add_generation_prompt=True); "
+            "llm = LLM(model=model, dtype='bfloat16', max_model_len=8192, limit_mm_per_prompt={'image': 1}, "
+            "mm_processor_kwargs=vllm_mm_kwargs(side), gpu_memory_utilization=0.85, generation_config='vllm', seed=0); "
+            "reqs = [{'prompt': txt, 'multi_modal_data': {'image': load_drawing(p, side, crop=crop)}} for p in paths]; "
+            "outs = llm.generate(reqs, SamplingParams(temperature=0.0, max_tokens=256, stop_token_ids=stop), use_tqdm=False); "
+            "fmt = normalize_readout_line if ro_mode else parse_reader_to_readout; "
+            "pickle.dump([fmt(o.outputs[0].text) + '\\n' for o in outs], open(outp, 'wb'))"
+        )
+        subprocess.run([sys.executable, "-c", helper, reader_model, str(side), "1" if crop else "0", in_pkl, out_pkl],
+                       check=True)
+        return pickle.load(open(out_pkl, "rb"))
+

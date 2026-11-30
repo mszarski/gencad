@@ -56,7 +56,10 @@ def main():
     ap.add_argument("--drawings", required=True)
     ap.add_argument("--extra", default=None)
     ap.add_argument("--drawing_side", type=int, default=None, help="default: the model's gencad_vlm.json, else 2048")
-    ap.add_argument("--crop", action="store_true", help="crop empty white margin of drawing sheets before resizing")
+    ap.add_argument("--crop", action="store_true", help="crop empty white margin of drawing sheets for the CAD writer")
+    ap.add_argument("--reader_crop", action="store_true", default=True,
+                    help="crop empty white margin of drawing sheets for --reader_model (default: True)")
+    ap.add_argument("--no_reader_crop", dest="reader_crop", action="store_false")
     ap.add_argument("--max_new_tokens", type=int, default=1536)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--prefill", choices=["none", "oracle"], default="none",
@@ -67,7 +70,7 @@ def main():
     import pandas as pd
     from transformers import AutoProcessor
     from vllm import LLM, SamplingParams
-    from mm.vlm_cad import DRAWING_PROMPT, _messages, configure, load_drawing, vllm_mm_kwargs
+    from mm.vlm_cad import DRAWING_PROMPT, _messages, configure, load_drawing, run_reader_subprocess, vllm_mm_kwargs
     import mm.vlm_cad as V
     configure(a.model)
     side = a.drawing_side or V.DRAWING_SIDE or 2048
@@ -83,31 +86,7 @@ def main():
     pre += [""] * (len(items) - len(pre))
 
     if a.reader_model and a.prefill == "none":
-        import subprocess, tempfile
-        with tempfile.TemporaryDirectory() as rtmp:
-            in_pkl = os.path.join(rtmp, "items.pkl")
-            out_pkl = os.path.join(rtmp, "pre.pkl")
-            pickle.dump([p for _, p, _ in items], open(in_pkl, "wb"))
-            helper = (
-                "import os, pickle, sys; "
-                "os.environ.setdefault('VLLM_USE_FLASHINFER_SAMPLER', '0'); "
-                "from transformers import AutoProcessor; from vllm import LLM, SamplingParams; "
-                "from mm.vlm_cad import _messages, load_drawing, vllm_mm_kwargs; "
-                "from infer import READER_PROMPT, parse_reader_to_readout; "
-                "model, side, crop, inp, outp = sys.argv[1], int(sys.argv[2]), sys.argv[3] == '1', sys.argv[4], sys.argv[5]; "
-                "paths = pickle.load(open(inp, 'rb')); "
-                "proc = AutoProcessor.from_pretrained(model); "
-                "stop = [proc.tokenizer.convert_tokens_to_ids('<|im_end|>'), proc.tokenizer.eos_token_id]; "
-                "txt = proc.apply_chat_template(_messages(object(), READER_PROMPT), tokenize=False, add_generation_prompt=True); "
-                "llm = LLM(model=model, dtype='bfloat16', max_model_len=8192, limit_mm_per_prompt={'image': 1}, "
-                "mm_processor_kwargs=vllm_mm_kwargs(side), gpu_memory_utilization=0.85, generation_config='vllm', seed=0); "
-                "reqs = [{'prompt': txt, 'multi_modal_data': {'image': load_drawing(p, side, crop=crop)}} for p in paths]; "
-                "outs = llm.generate(reqs, SamplingParams(temperature=0.0, max_tokens=256, stop_token_ids=stop), use_tqdm=False); "
-                "pickle.dump([parse_reader_to_readout(o.outputs[0].text) + '\\n' for o in outs], open(outp, 'wb'))"
-            )
-            subprocess.run([sys.executable, "-c", helper, a.reader_model, str(side), "1" if a.crop else "0",
-                            in_pkl, out_pkl], check=True)
-            pre = pickle.load(open(out_pkl, "rb"))
+        pre = run_reader_subprocess(a.reader_model, [p for _, p, _ in items], side=side, crop=a.reader_crop)
 
     proc = AutoProcessor.from_pretrained(a.model)
     stop = [proc.tokenizer.convert_tokens_to_ids("<|im_end|>"), proc.tokenizer.eos_token_id]

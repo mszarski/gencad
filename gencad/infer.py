@@ -163,8 +163,10 @@ def main():
     ap.add_argument("--images", nargs="*", default=[], help="1 to 4 view PNG/JPG images")
     ap.add_argument("--step", default=None, help="input STEP file to render into 4 canonical views and reconstruct")
     ap.add_argument("--drawing", default=None, help="input engineering drawing PNG/JPG")
-    ap.add_argument("--crop_drawing", action="store_true", default=True, help="crop empty white margin of drawing sheet")
+    ap.add_argument("--crop_drawing", action="store_true", default=True, help="crop empty white margin for the reader")
     ap.add_argument("--no_crop_drawing", dest="crop_drawing", action="store_false")
+    ap.add_argument("--crop_writer", action="store_true", default=False,
+                    help="crop empty white margin for the CAD writer (default: False for models trained uncropped)")
     ap.add_argument("--drawing_side", type=int, default=2048)
     ap.add_argument("--text", default=None, help="optional text description / constraint")
     ap.add_argument("--best_of", type=int, default=1, help="number of candidates (1 = greedy; e.g. 9 for renders, 8 for drawings)")
@@ -182,7 +184,8 @@ def main():
     import cadquery as cq
     from mm.cad_helpers import make_standalone
     from mm.cadquery_io import run_cadquery
-    from mm.vlm_cad import DRAWING_PROMPT, compose_views, configure, load_drawing, revision_text
+    from mm.vlm_cad import (DRAWING_PROMPT, READOUT_ONLY_PROMPT, compose_views, configure, is_readout_only_model,
+                            load_drawing, normalize_readout_line, revision_text)
     from scripts.render_views import DIRS, render, tessellate_cq
     from scripts.revise_guard import agreement_refs
 
@@ -192,16 +195,18 @@ def main():
     if a.drawing:
         prefill = ""
         if a.reader_model:
+            ro_mode = is_readout_only_model(a.reader_model)
             reader = LocalRunner(a.reader_model, backend=a.backend, drawing_side=a.drawing_side, gpu_mem=0.4)
             sheet_r = load_drawing(a.drawing, side=a.drawing_side, crop=a.crop_drawing)
-            raw_read = reader.generate(sheet_r, READER_PROMPT, n=1, max_new_tokens=256)[0]
-            prefill = parse_reader_to_readout(raw_read) + "\n"
+            r_prompt = READOUT_ONLY_PROMPT if ro_mode else READER_PROMPT
+            raw_read = reader.generate(sheet_r, r_prompt, n=1, max_new_tokens=256)[0]
+            prefill = (normalize_readout_line(raw_read) if ro_mode else parse_reader_to_readout(raw_read)) + "\n"
             meta["readout"] = prefill.strip()
             del reader
             import gc
             gc.collect()
         runner = LocalRunner(a.model, backend=a.backend, drawing_side=a.drawing_side, gpu_mem=0.45 if a.reader_model else 0.85)
-        sheet = load_drawing(a.drawing, side=a.drawing_side, crop=a.crop_drawing)
+        sheet = load_drawing(a.drawing, side=a.drawing_side, crop=a.crop_writer)
         cands = runner.generate(sheet, DRAWING_PROMPT, prefill=prefill, n=max(1, a.best_of), temp=a.temp,
                                 max_new_tokens=a.max_new_tokens)
         if len(cands) > 1:
