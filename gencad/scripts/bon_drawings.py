@@ -25,9 +25,11 @@ def _centred(s):
 
 
 def pick(args):
-    """(gt_code or None, [codes]) -> dict with per-candidate validity, pairwise agreement, GT IoUs and the pick."""
-    gt_code, codes = args
+    """(gt_code or None, [codes][, picker]) -> dict with validity, agreement, spec scores, GT IoUs and the pick."""
+    gt_code, codes = args[0], args[1]
+    picker = args[2] if len(args) > 2 else "harmonic"
     from mm.cadquery_io import iou, run_cadquery
+    from mm.spec_check import harmonic_consensus_spec, spec_score
     sols = []
     for c in codes:
         try:
@@ -36,20 +38,30 @@ def pick(args):
         except Exception:  # noqa: BLE001
             sols.append(None)
     n = len(codes)
-    A = np.zeros((n, n))
-    for i in range(n):
-        for j in range(i + 1, n):
-            if sols[i] is not None and sols[j] is not None:
-                try:
-                    A[i, j] = A[j, i] = min(iou(sols[i], sols[j]), 1.0)
-                except Exception:  # noqa: BLE001
-                    pass
     valid = [s is not None for s in sols]
-    agree = [A[i].sum() / max(n - 1, 1) if valid[i] else -1.0 for i in range(n)]
-    best = int(np.argmax(agree)) if any(valid) else 0
-    if valid[0] and agree[0] >= agree[best] - 1e-9:
-        best = 0
-    out = {"valid": valid, "agree": [float(x) for x in agree], "pick": best}
+    ro = next((c.splitlines()[0] for c in codes if c and c.lstrip().startswith("# read:")), "")
+    specs = [spec_score(sols[i], ro)["total"] if (valid[i] and ro) else -1.0 for i in range(n)]
+
+    if picker == "spec" and ro:
+        agree = specs
+        rank = [round(specs[i], 4) if valid[i] else -1.0 for i in range(n)]
+    else:
+        A = np.zeros((n, n))
+        for i in range(n):
+            for j in range(i + 1, n):
+                if sols[i] is not None and sols[j] is not None:
+                    try:
+                        A[i, j] = A[j, i] = min(iou(sols[i], sols[j]), 1.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+        agree = [A[i].sum() / max(n - 1, 1) if valid[i] else -1.0 for i in range(n)]
+        if picker == "harmonic" and ro:
+            rank = [round(harmonic_consensus_spec(agree[i], specs[i]), 4) if valid[i] else -1.0 for i in range(n)]
+        else:
+            rank = [round(agree[i], 6) if valid[i] else -1.0 for i in range(n)]
+
+    best = max(range(n), key=lambda i: (rank[i], i == 0)) if any(valid) else 0
+    out = {"valid": valid, "agree": [float(x) for x in agree], "specs": [float(x) for x in specs], "pick": best}
     if gt_code:
         g = run_cadquery(gt_code)
         if g is None:
@@ -74,6 +86,8 @@ def main():
     ap.add_argument("--extra", default=None)
     ap.add_argument("--n", type=int, default=8)
     ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--picker", choices=["harmonic", "consensus", "spec"], default="harmonic",
+                    help="harmonic: H(consensus, B-rep spec) (default); spec: fast zero-boolean B-rep spec check only")
     ap.add_argument("--max_new_tokens", type=int, default=1536)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--crop", action="store_true", help="crop empty white margin for the CAD writer")
@@ -119,7 +133,7 @@ def main():
     from pebble import ProcessPool
     res = {}
     with ProcessPool(max_workers=usable_cpus(), max_tasks=50) as pool:
-        fs = [(u, pool.schedule(pick, args=((g, c),), timeout=90)) for (u, _, g), c in zip(items, cands)]
+        fs = [(u, pool.schedule(pick, args=((g, c, a.picker),), timeout=90)) for (u, _, g), c in zip(items, cands)]
         for u, f in fs:
             try:
                 res[u] = f.result()

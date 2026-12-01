@@ -38,9 +38,10 @@ swap did not bring it back. Given the true read-out the model builds at size (51
 next would be a separate reader from the base model or a re-run of the line with a reading task kept in the mix.
 Spend this round ~$44.
 
-**Audit, fixes & dedicated 2B drawing reader 2026-11-30:** fixed 20+ deterministic bugs across inference, rendering,
-SolidCraft conversion, drawings, scaling, SFT/GRPO training, baselines, and HF Jobs (`gencad/tests/test_pipeline_fixes.py`,
-9/9 pass), then fine-tuned `results/vlm_reader_v1/model`:
+**Audit, fixes, dedicated 2B drawing reader & B-rep spec picker 2026-11-30:** fixed 20+ deterministic bugs across
+inference, rendering, SolidCraft conversion, drawings, scaling, SFT/GRPO training, baselines, and HF Jobs
+(`gencad/tests/test_pipeline_fixes.py`, 10/10 pass), fine-tuned `results/vlm_reader_v1/model`, and added a deterministic
+B-rep spec-consistency picker (`gencad/mm/spec_check.py`, inspired by arXiv:2611.02659 Eq. 4):
 - Added standalone `gencad/infer.py` (`--images`, `--step`, `--drawing --reader_model`) outputting standalone `.py`
   (with `near()` inlined), `.step`, `.stl`, and `_preview.png` without needing dataset/GT files.
 - Fixed 3.5x 128 px edge-thickness bias in render selection (`render_matched`): re-scoring `gbon_real_0` on the 600 real
@@ -53,10 +54,11 @@ SolidCraft conversion, drawings, scaling, SFT/GRPO training, baselines, and HF J
   82,948 `draw3` sheets, `read_f1: 90.5 %` on `draw3_val`). Paired with `results/vlm_draw3/model` on `draw3_val` (559
   random-sized 10-500 mm sheets, zero GT access): **1-answer `abs_iou` jumped 8.2 -> 56.6 (+48.45 +- 1.47 paired;
   +45.51 +- 1.50 vs `vlm_draw2`), `size_corr_log` -0.014 -> 0.986, median size error 3.3 %, 71.9 % within 5 %**;
-  **Best-of-8 consensus reached 62.7 abs IoU / 99.4 % valid** (62.2 / 98.9 % across all 559 with greedy fallback,
-  **+54.04 +- 1.28** vs `vlm_draw3`, **+51.10 +- 1.35** vs `vlm_draw2`; 6/6 valid on `cgb_sheets`). Total session spend:
-  **$11.10** of $12-$15 budget. Next optional lever: regenerate Style v4 drawings + finish writer SFT/GRPO to lift shape
-  `own_iou` from ~59 back to ~75+.
+  Best-of-8 3D consensus reached 62.6 (`n=554`) / 62.3 (`n=559`), and **harmonic(consensus, B-rep spec) reached 63.8
+  abs IoU / 99.5 % valid** on `n=554` (**+1.17 +- 0.46, 2.5 sigma** over pure consensus; **63.4** across all 559,
+  **+55.20 +- 1.27** vs `vlm_draw3`; even `spec_only` with zero 3D booleans beats pure consensus at **63.5 / 63.2**;
+  6/6 valid on `cgb_sheets`). Total session spend: **$11.15** of $12-$15 budget. Next optional lever: regenerate Style v4
+  drawings + finish writer SFT/GRPO to lift shape `own_iou` from ~59 back to ~75+.
 
 ---
 

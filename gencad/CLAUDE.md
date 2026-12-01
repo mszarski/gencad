@@ -1040,7 +1040,8 @@ detail < 0.8. Use detail alongside own IoU from now on; RL reward planned as 0.6
   | 2-stage (`Qwen3-VL-2B` zero-shot reader + `vlm_draw3`, CROP=1) | 25.4 | 34.8 | 81.8 | 0.917 | 28.2 % | +17.28 +- 1.30 |
   | `vlm_draw3` s500 + GT `# read:` oracle | 51.2 | 54.6 | 92.3 | 0.976 | 62.8 % | +43.0 |
   | **`vlm_reader_v1` (400 steps) + `vlm_draw3`, 1 answer** (`draweval_reader_v1`) | **56.6** | **58.5** | **90.3** | **0.986** | **71.9 %** | **+48.45 +- 1.47** |
-  | **`vlm_reader_v1` + `vlm_draw3`, Best-of-8** (`drawbon_reader_v1`, all 559 / 533 non-timeout) | **62.2 / 62.7** | — | **98.9 / 99.4** | — | — | **+54.04 +- 1.28** |
+  | **`vlm_reader_v1` + `vlm_draw3`, Best-of-8 consensus** (`drawbon_reader_v1`, all 559 / 554 scored) | **62.3 / 62.6** | — | **98.9 / 99.3** | — | — | **+54.04 +- 1.28** |
+  | **`vlm_reader_v1` + `vlm_draw3`, Best-of-8 harmonic(consensus, spec)** (`spec_pick_eval`, all 559 / 554 scored) | **63.4 / 63.8** | — | **99.1 / 99.5** | — | — | **+55.20 +- 1.27** |
 - **Dedicated 2B `# read:` reader (`results/vlm_reader_v1/model`, job `6b0d350054072e8b71722246`):** fine-tuned
   `Qwen/Qwen3-VL-2B-Instruct` with `train_vlm_cq.py --readout_only` on the 82,948 `draw3` sheets (balanced 35 % recode /
   40 % gen / 25 % real, 80 % cropped, `bs=4, accum=8, lr=2e-5`). Note: full 2048 px step rate on H200 was 12.0 s/step
@@ -1048,14 +1049,29 @@ detail < 0.8. Use detail alongside own IoU from now on; RL reward planned as 0.6
   reached **`read_f1: 90.51 %`** (`recall 90.80 %, prec 90.73 %, size_exact 57.81 %`). Stopped cleanly after s400 save
   (86.8 min, $7.23). End-to-end with `vlm_draw3` (`draweval_reader_v1`, `drawbon_reader_v1` + `drawbon_score_v1`,
   gallery `results/draweval_reader_v1/gallery.png`): greedy `abs_iou` **56.6** (median size err **3.3 %**, recode 59.2,
-  rich `gt` 53.9), Best-of-8 consensus **62.7** on the 533 non-timeout parts (**62.2** across all 559 with greedy
-  fallback; `+51.10 +- 1.35` paired vs `vlm_draw2`; CADGenBench `cgb_sheets` valid **6/6**). Total session spend:
-  **$11.10** (within $12-$15 budget).
+  rich `gt` 53.9), Best-of-8 consensus **62.7** on the 533 non-timeout parts (**62.3** across all 559 with greedy
+  fallback; `+51.10 +- 1.35` paired vs `vlm_draw2`; CADGenBench `cgb_sheets` valid **6/6**).
+- **Deterministic B-rep spec-consistency picker (`mm/spec_check.py`, `bon_drawings.py --picker harmonic|spec|consensus`,
+  job `6b0e78d96c5d61fff192e609`, $0.05; inspired by Parametric CAD Bench v3, arXiv:2611.02659 Eq. 4):** inspects each
+  candidate's OCCT `BRepAdaptor_Surface` faces (<1 ms/solid, zero booleans) to verify overall spans, coaxial full/majority
+  cylinders (`sum_du >= 2.95` rad, separating through/blind holes and shafts with multiplicity counts `Nx D` from 90 deg
+  fillet arcs and torus minor radii), planar step `levels`, and hole-to-edge / hole-to-centre distances against `# read:`.
+  Paired on `results/drawbon_reader_v1/bon_cands.pkl` (`results/drawbon_reader_v1/spec_pick.json`, `n=554` scored parts /
+  `n=559` all parts with greedy fallback):
+  | picker (8 cands, `vlm_reader_v1` + `vlm_draw3`) | abs IoU (`n=554` / `n=559`) | recode (`n=284`) | rich `gt` (`n=270`) | valid | paired vs consensus (`n=554`) |
+  |---|---|---|---|---|---|
+  | greedy | 57.32 / 56.61 | 60.05 | 54.45 | 91.7 % | -5.30 +- 0.89 |
+  | 3D consensus (`bon_drawings` old default) | 62.62 / 62.27 | 64.90 | 60.22 | 99.3 % | — |
+  | **`spec_only`** (zero 3D booleans, ~100x faster) | **63.54 / 63.18** | **66.59** | 60.34 | **99.5 %** | **+0.93 +- 0.77** |
+  | **`harmonic(consensus, spec)`** (new default) | **63.79 / 63.43** | **66.18** | **61.28** | **99.5 %** | **+1.17 +- 0.46 (2.5 sigma)** |
+  | oracle (best of 8) | 72.56 / — | 73.94 | 71.10 | 99.5 % | +9.94 |
+  Caveat: ~8.8 pts of the 8-sample oracle gap remain because `# read:` captures printed dimensions, not un-dimensioned
+  visual topology (flange orientation, rib layout, pocket shape). Total session spend: **$11.15**.
 - **Training, baseline & launcher fixes:** `mm/vlm_cad.py` removed `0.72` pixel-cap truncation, added `vllm_mm_kwargs`,
   fixed BPE boundary label masking in `encode_batch`; `train_vlm_grpo.py` fixed dynamic `1/len(keep)` grad scaling,
   filtered non-EOS truncated positive rollouts, cleaned `/tmp/edit_*`, split `dc`/`rich` val valid rates, and promoted
   best-val checkpoint to `out/model`; `claude_baseline.py` restored 896 px grids (was 224 px!) and 4,500-item batch
-  chunking; `jobs/launch.sh` auto-excludes `data/` in a temp snapshot (`tests/test_pipeline_fixes.py`: 9/9 pass).
+  chunking; `jobs/launch.sh` auto-excludes `data/` in a temp snapshot (`tests/test_pipeline_fixes.py`: 10/10 pass).
 
 ### Visual check and an "own" IoU quirk (`scripts/gallery.py`, bucket `results/gallery/gallery_view4.png`)
 14 test parts (8 random novel, 4 where GRPO beats SFT most, 2 where it is worst): input, GT, SFT, Claude, full-res, GRPO,

@@ -43,8 +43,13 @@ a base VLM with intact OCR can supply `# read: ...` directly to the CAD writer.
 - **Solved with a dedicated local 2B reader (`results/vlm_reader_v1/model`):** fine-tuning base Qwen3-VL-2B for 400
   steps (`train_vlm_cq.py --readout_only`, 80 % cropped sheets) reached **90.5 % dimension F1** (90.8 % recall, 90.7 %
   precision) on `draw3_val`. Feeding its `# read:` output into `vlm_draw3` jumped single-answer true-size IoU from
-  **8.2 → 56.6** (0.986 log-size correlation, 3.3 % median size error, 71.9 % within 5 %) and **Best-of-8 consensus to
-  62.2 / 62.7 true-size IoU** (99 % valid; +54.0 ± 1.3 paired vs `vlm_draw3`, +51.1 ± 1.4 vs `vlm_draw2`).
+  **8.2 → 56.6** (0.986 log-size correlation, 3.3 % median size error, 71.9 % within 5 %) and Best-of-8 3D consensus to
+  62.3 / 62.6 true-size IoU.
+- **Deterministic B-rep spec-consistency picker (`mm/spec_check.py`, `bon_drawings.py --picker harmonic`):** checking
+  each candidate solid's OCCT surfaces (overall spans, full coaxial holes/shafts vs partial fillet arcs, step levels,
+  and hole offsets) against the `# read:` specification and taking the harmonic mean with 3D consensus (inspired by
+  arXiv:2611.02659 Eq. 4) lifts Best-of-8 to **63.4 / 63.8 true-size IoU** (**+1.17 ± 0.46** paired over pure consensus,
+  99.5 % valid); even `spec` alone (zero 3D booleans, ~100× faster) beats pure consensus at **63.2 / 63.5**.
 
 ## Not done yet
 

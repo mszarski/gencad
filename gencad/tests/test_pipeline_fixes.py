@@ -211,3 +211,19 @@ def test_features_no_tmp_leak():
     after = set(os.listdir(tempfile.gettempdir()))
     assert res is not None and any(f["family"] == "holes" for f in res[1])
     assert after - before == set()
+
+
+def test_spec_check_and_harmonic_picker():
+    from scripts.bon_drawings import pick
+
+    ro = "# read: size 100.0 x 60.0 x 12.0; dia 4x 6.0; r 5.0; from edge x 15.0, y 12.0\n"
+    no_holes = ro + "import cadquery as cq\nr = cq.Workplane('XY').box(100, 60, 12).edges('|Z').fillet(5)"
+    exact = (ro + "import cadquery as cq\n"
+             "r = cq.Workplane('XY').box(100, 60, 12).edges('|Z').fillet(5)"
+             ".faces('>Z').workplane().rect(70, 36, forConstruction=True).vertices().hole(6)")
+    # Two plain-slab candidates have high mutual volume IoU (~1.0), but harmonic(consensus, spec) picks `exact` (index 2)!
+    info = pick((None, [no_holes, no_holes, exact], "harmonic"))
+    assert info["pick"] == 2
+    info_sp = pick((None, [no_holes, exact], "spec"))
+    assert info_sp["pick"] == 1
+

@@ -189,13 +189,16 @@ broken code (1.2 %), but only 50.3 from one view (ours 62.6). So the earlier "Cl
 was mostly about DeepCAD's conventions: on real designs from 4 views a frontier model is already about as good as
 our trained 2B — which makes it a good teacher for real-part training data.
 
-**Engineering drawings in millimetres (Nov 24-25).** To target the CADGenBench benchmark (drawing sheet -> STEP,
-scored at true size) we made ~130k synthetic dimensioned drawings with SolidCraft (CAD-Recode, our generator
-families, our real-part programs), in two styles, and fine-tuned the 2B on them (`vlm_draw_pilot`, then `vlm_draw2`).
-On 548 held-out drawings in the more realistic style, volume IoU at true size went from ~0 (render model) to 45 (pilot)
-to 60 (`vlm_draw2`), 64 with best-of-8 and a consensus picker; median size error 2.6 %. Simple CAD-Recode-style parts
-reach ~80-86; busy generated parts ~39 (sizes misread). 4 of the 6 public CADGenBench sheets we tried build (6 of 6
-with best-of-8); no benchmark submission yet. Render skills kept (DeepCAD view4 91.7).
+**Engineering drawings in millimetres (Nov 24-30).** To target the CADGenBench benchmark (drawing sheet -> STEP,
+scored at true size) we made synthetic dimensioned drawings with SolidCraft (`vlm_draw_pilot`, `vlm_draw2`). While
+`vlm_draw2` reached 60 true-size IoU on dataset-sized sheets, randomising part sizes (10-500 mm, Style v3) revealed it
+had memorized dataset scale and scored **11.1** true-size IoU (size correlation -0.01) because render-only fine-tuning
+had erased the base VLM's text reading (70 % -> 2 % recall). Fine-tuning a dedicated local 2B `# read:` reader from the
+base model (`vlm_reader_v1`, 400 steps, 90.5 % dimension F1) and feeding its read-out into `vlm_draw3` jumped
+random-size 1-answer true-size IoU from **8.2 -> 56.6** (log-size correlation **0.986**, median size error **3.3 %**),
+and Best-of-8 with a harmonic 3D-consensus + deterministic B-rep spec-consistency picker (`mm/spec_check.py`) reached
+**63.4 / 63.8** (99.5 % valid; +1.17 ± 0.46 over pure 3D consensus). Render best-of-9 on real Fusion 360 parts also
+reached **72.1 own IoU / 74.2 detail** (`vlm_grpo_self` + matched-downsample `render_matched`).
 
 ## Current standings (test set, own IoU %, all parts / novel parts)
 

@@ -58,15 +58,18 @@ synthetic drawings are made with SolidCraft from our programs. See [drawings.md]
 | `vlm_draw3` (step 1000, stopped) | style v3 | 89 % | 8.2 | 56.0 | no (-0.01) |
 | `vlm_draw3` (s500) given the true read-out line | style v3 | 92 % | 51.2 | 54.6 | oracle (0.98) |
 | **`vlm_reader_v1` + `vlm_draw3`, one answer** | style v3 (559 sheets) | **90 %** | **56.6** | **58.5** | **yes** (0.986 corr, 3.3 % median err) |
-| **`vlm_reader_v1` + `vlm_draw3`, Best-of-8 consensus** | style v3 (559 / 533 sheets) | **99 %** | **62.2 / 62.7** | – | **yes** (+54.0 ± 1.3 vs `vlm_draw3`) |
+| `vlm_reader_v1` + `vlm_draw3`, Best-of-8 consensus | style v3 (559 / 554 sheets) | 99 % | 62.3 / 62.6 | – | yes (+54.0 ± 1.3 vs `vlm_draw3`) |
+| **`vlm_reader_v1` + `vlm_draw3`, Best-of-8 harmonic(consensus, spec)** | style v3 (559 / 554 sheets) | **99.5 %** | **63.4 / 63.8** | – | **yes** (+1.17 ± 0.46 vs consensus) |
 
 Reading: our render-trained line had lost the base VLM's text reading (70 % -> 2 % recall on printed dimensions). Fine-tuning
 a dedicated local 2B reader (`vlm_reader_v1`, 400 steps from base Qwen3-VL-2B) reached **90.5 % dimension F1** on cropped
 sheets; feeding its `# read:` line into `vlm_draw3` closes nearly 100 % of the size gap (56.6 true-size vs 58.5 shape-only
-on one answer, **62.2 / 62.7** with Best-of-8 consensus).
+on one answer), and combining 3D consensus with deterministic B-rep spec checking (`mm/spec_check.py`) reaches **63.4 / 63.8**
+with Best-of-8.
 
 ## Things that did not help
 
 DPO on sampled pairs, small on-policy RL with HF generation, imitation of Claude's programs (different coding style
-broke the model), a 4B model on a shortened recipe, multi-turn feature-edit RL, and picking drawing answers by OCR'd
-dimensions. Details and reasons in `gencad/CLAUDE.md` and `HANDOFF.md`.
+broke the model), a 4B model on a shortened recipe, multi-turn feature-edit RL, and picking drawing answers by raw
+tesseract-OCR'd numbers (whereas structured `# read:` + coaxial B-rep surface inspection did help). Details and reasons
+in `gencad/CLAUDE.md` and `HANDOFF.md`.

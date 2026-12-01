@@ -15,7 +15,7 @@ trained on ~1M procedural programs and then post-trained with online reinforceme
 | DeepCAD test parts | 4 renders | **91.4 IoU** (88.4 on unseen parts), one answer | GenCAD ~22; Claude Opus 5.5 zero-shot 83.4; cadrille + RL 92.2 |
 | Real designs (Fusion 360 Gallery, 600 parts) | 4 renders | **72.1 own IoU / 74.2 detail** with best-of-9 picking (66.5 one answer) | Claude Opus 5.5 zero-shot 66.5 |
 | Procedural parts with real features (fillets, holes, revolves…) | 4 renders | **~82-84 own IoU** | 55 before training on them |
-| Engineering drawings → part in millimetres | 1 drawing sheet (random 10-500 mm) | **62.2 true-size IoU** Best-of-8 (**56.6** one answer, 0.986 size corr, 3.3 % median size err) via local 2B reader + writer | 8.2-11.1 before dedicated reader; [CADGenBench](https://github.com/huggingface/cadgenbench) target |
+| Engineering drawings → part in millimetres | 1 drawing sheet (random 10-500 mm) | **63.4 / 63.8 true-size IoU** Best-of-8 (**56.6** one answer, 0.986 size corr, 3.3 % median size err) via local 2B reader + writer + B-rep spec check | 8.2-11.1 before dedicated reader; [CADGenBench](https://github.com/huggingface/cadgenbench) target |
 
 IoU = volume intersection over union with the true part, in %, invalid code = 0. "own" fits each solid to its own
 box (size ignored). Details, caveats and paired comparisons: [docs/results.md](docs/results.md).
