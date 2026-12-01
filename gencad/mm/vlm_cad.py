@@ -7,8 +7,12 @@ prompt natively and writes the program as plain text (either legacy DeepCAD comm
 from __future__ import annotations
 
 import numpy as np
-import torch
 from PIL import Image
+
+try:
+    import torch
+except ImportError:  # lightweight CPU jobs (e.g. drawgen in python:3.12-trixie) use image/readout helpers without torch
+    torch = None
 
 SIDE = 448                                                           # model input image side (14 x 32 px patches)
 INSTRUCTION = "Write the CAD program for this part."
@@ -224,8 +228,10 @@ class VLMCad:
         self.tok = processor.tokenizer
 
     @classmethod
-    def from_pretrained(cls, path, dtype=torch.float32, **kw):
+    def from_pretrained(cls, path, dtype=None, **kw):
         from transformers import AutoModelForImageTextToText, AutoProcessor
+        if dtype is None:
+            dtype = torch.float32
         processor = AutoProcessor.from_pretrained(path)
         configure(path)
         set_pixel_range(processor)
@@ -257,13 +263,13 @@ class VLMCad:
         enc = self.batch(images, prompts, targets).to(self.device)
         return self.model(**enc).loss
 
-    @torch.no_grad()
     def generate(self, images, prompts, max_new_tokens=1024, parse_deepcad=True, **kw):
         """-> (list of (L, 17) programs or None, raw texts)."""
-        enc = self.batch(images, prompts).to(self.device)
-        kw.setdefault("do_sample", False)
-        out = self.model.generate(**enc, max_new_tokens=max_new_tokens, pad_token_id=self.tok.pad_token_id, **kw)
-        texts = self.tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+        with torch.no_grad():
+            enc = self.batch(images, prompts).to(self.device)
+            kw.setdefault("do_sample", False)
+            out = self.model.generate(**enc, max_new_tokens=max_new_tokens, pad_token_id=self.tok.pad_token_id, **kw)
+            texts = self.tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
         if not parse_deepcad:
             return [None] * len(texts), texts
         try:
