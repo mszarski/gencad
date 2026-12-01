@@ -403,10 +403,10 @@ case "$STAGE" in
 
   drawbon)    # best-of-N on drawings with a consensus picker (scripts/bon_drawings.py); INIT = model; DRAW = tars; DRAWDIR
     need_cq
-    need_vllm
+    [[ "${SCORE_ONLY:-0}" == "1" ]] || need_vllm
     for d in ${DRAW:-draw_val}; do tar -xf "/work/data/$d.tar" -C data; done
     [[ -d data/cgb_sheets || ! -d /work/data/cgb_sheets ]] || cp -r /work/data/cgb_sheets data/
-    python scripts/bon_drawings.py --model "${INIT:?set INIT=<model dir>}" ${READER:+--reader_model "$READER"} \
+    python scripts/bon_drawings.py ${INIT:+--model "$INIT"} ${READER:+--reader_model "$READER"} \
         ${CROP:+--crop} --drawings "data/${DRAWDIR:-draw_val}" --extra data/cgb_sheets \
         --out "results/$RUN/bon.json" "$@" ;;
 

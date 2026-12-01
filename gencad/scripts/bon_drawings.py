@@ -96,7 +96,7 @@ def pick(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--model", default=None)
     ap.add_argument("--reader_model", default=None,
                     help="optional fine-tuned or base VLM to read sheet dimensions into '# read: ...'")
     ap.add_argument("--drawings", required=True)
@@ -111,45 +111,63 @@ def main():
     ap.add_argument("--reader_crop", action="store_true", default=True,
                     help="crop empty white margin for --reader_model (default: True)")
     ap.add_argument("--no_reader_crop", dest="reader_crop", action="store_false")
+    ap.add_argument("--skip_pick", action="store_true", help="only write *_cands.pkl on GPU and skip CPU OCCT picking")
+    ap.add_argument("--score_cands", default=None, help="existing *_cands.pkl to score on CPU without loading vLLM")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    import gc
+    import multiprocessing as mp
     import pandas as pd
-    from transformers import AutoProcessor
-    from vllm import LLM, SamplingParams
-    from mm.vlm_cad import DRAWING_PROMPT, _messages, configure, load_drawing, run_reader_subprocess, vllm_mm_kwargs
-    import mm.vlm_cad as V
-    configure(a.model)
-    side = V.DRAWING_SIDE or 2048
     D = pd.read_parquet(os.path.join(a.drawings, "drawings.parquet")).head(a.limit)
     items = [(u, os.path.join(a.drawings, f), c) for u, f, c in zip(D.uid, D.png, D.code)]
     if a.extra and os.path.isdir(a.extra):
         items += [("x_" + os.path.splitext(f)[0], os.path.join(a.extra, f), None) for f in sorted(os.listdir(a.extra))
                   if f.endswith(".png")]
-    pre = (run_reader_subprocess(a.reader_model, [p for _, p, _ in items], side=side, crop=a.reader_crop)
-           if a.reader_model else [""] * len(items))
-    proc = AutoProcessor.from_pretrained(a.model)
-    stop = [proc.tokenizer.convert_tokens_to_ids("<|im_end|>"), proc.tokenizer.eos_token_id]
-    text = proc.apply_chat_template(_messages(object(), DRAWING_PROMPT), tokenize=False, add_generation_prompt=True)
-    llm = LLM(model=a.model, dtype="bfloat16", max_model_len=8192, limit_mm_per_prompt={"image": 1},
-              mm_processor_kwargs=vllm_mm_kwargs(side), gpu_memory_utilization=0.85, generation_config="vllm", seed=0)
-    reqs = [{"prompt": text + pf, "multi_modal_data": {"image": load_drawing(p, side, crop=a.crop)}}
-            for (_, p, _), pf in zip(items, pre)]
-    greedy = llm.generate(reqs, SamplingParams(temperature=0.0, max_tokens=a.max_new_tokens, stop_token_ids=stop),
-                          use_tqdm=False)
-    if a.n > 1:
-        samp = llm.generate(reqs, SamplingParams(temperature=a.temperature, n=a.n - 1, max_tokens=a.max_new_tokens,
-                                                 stop_token_ids=stop), use_tqdm=False)
-        cands = [[(pf + g.outputs[0].text).strip()] + [(pf + o.text).strip() for o in s.outputs]
-                 for g, s, pf in zip(greedy, samp, pre)]
+    if a.score_cands:
+        saved = pickle.load(open(a.score_cands, "rb"))
+        by_u = {u: c for (u, _), c in zip(saved["items"], saved["cands"])}
+        items = [(u, p, g) for u, p, g in items if u in by_u]
+        cands = [by_u[u] for u, _, _ in items]
     else:
-        cands = [[(pf + g.outputs[0].text).strip()] for g, pf in zip(greedy, pre)]
+        if not a.model:
+            raise ValueError("--model is required unless --score_cands is provided")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+        from transformers import AutoProcessor
+        from vllm import LLM, SamplingParams
+        from mm.vlm_cad import DRAWING_PROMPT, _messages, configure, load_drawing, run_reader_subprocess, vllm_mm_kwargs
+        import mm.vlm_cad as V
+        configure(a.model)
+        side = V.DRAWING_SIDE or 2048
+        pre = (run_reader_subprocess(a.reader_model, [p for _, p, _ in items], side=side, crop=a.reader_crop)
+               if a.reader_model else [""] * len(items))
+        proc = AutoProcessor.from_pretrained(a.model)
+        stop = [proc.tokenizer.convert_tokens_to_ids("<|im_end|>"), proc.tokenizer.eos_token_id]
+        text = proc.apply_chat_template(_messages(object(), DRAWING_PROMPT), tokenize=False, add_generation_prompt=True)
+        llm = LLM(model=a.model, dtype="bfloat16", max_model_len=8192, limit_mm_per_prompt={"image": 1},
+                  mm_processor_kwargs=vllm_mm_kwargs(side), gpu_memory_utilization=0.85, generation_config="vllm", seed=0)
+        reqs = [{"prompt": text + pf, "multi_modal_data": {"image": load_drawing(p, side, crop=a.crop)}}
+                for (_, p, _), pf in zip(items, pre)]
+        greedy = llm.generate(reqs, SamplingParams(temperature=0.0, max_tokens=a.max_new_tokens, stop_token_ids=stop),
+                              use_tqdm=False)
+        if a.n > 1:
+            samp = llm.generate(reqs, SamplingParams(temperature=a.temperature, n=a.n - 1, max_tokens=a.max_new_tokens,
+                                                     stop_token_ids=stop), use_tqdm=False)
+            cands = [[(pf + g.outputs[0].text).strip()] + [(pf + o.text).strip() for o in s.outputs]
+                     for g, s, pf in zip(greedy, samp, pre)]
+        else:
+            cands = [[(pf + g.outputs[0].text).strip()] for g, pf in zip(greedy, pre)]
+        os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+        cands_path = os.path.splitext(a.out)[0] + "_cands.pkl"
+        pickle.dump({"items": [(u, p) for u, p, _ in items], "cands": cands}, open(cands_path, "wb"))
+        del llm
+        gc.collect()
+        if a.skip_pick:
+            print(f"[bon] wrote {cands_path} ({len(cands)} items, --skip_pick)", flush=True)
+            return
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
-    pickle.dump({"items": [(u, p) for u, p, _ in items], "cands": cands},
-                open(os.path.splitext(a.out)[0] + "_cands.pkl", "wb"))
     from pebble import ProcessPool
     res = {}
-    with ProcessPool(max_workers=usable_cpus(), max_tasks=50) as pool:
+    with ProcessPool(max_workers=usable_cpus(), max_tasks=50, context=mp.get_context("spawn")) as pool:
         fs = [(u, pool.schedule(pick, args=((g, c, a.picker, p),), timeout=120))
               for (u, p, g), c in zip(items, cands)]
         for u, f in fs:
