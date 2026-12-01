@@ -211,9 +211,11 @@ def main():
                                 max_new_tokens=a.max_new_tokens)
         if len(cands) > 1:
             from scripts.bon_drawings import pick as pick_drawing
-            info = pick_drawing((None, cands))
+            info = pick_drawing((None, cands, "tri", a.drawing))
             best_idx = info["pick"]
             meta["agreement"] = info["agree"][best_idx]
+            meta["spec_score"] = info["specs"][best_idx]
+            meta["hlr_score"] = info["hlr"][best_idx]
         else:
             best_idx = 0
         code = cands[best_idx]

@@ -301,44 +301,48 @@ def dims_readout(dims, decimals=1):
     return "# read: " + "; ".join(parts)
 
 
-def crop_drawing_sheet(im: Image.Image, pad_frac: float = 0.03, threshold: int = 242) -> Image.Image:
+def crop_drawing_sheet(im: Image.Image, pad_frac: float = 0.03, threshold: int = 248) -> Image.Image:
     """Crop empty white sheet border and outer frame/title-block around actual drawing views, dimensions, and notes."""
     arr = np.asarray(im.convert("L"))
     h, w = arr.shape
-    ink = arr < threshold
+    ink = (arr < threshold).copy()
     try:
         import scipy.ndimage as ndi
-        lbl, n = ndi.label(ndi.binary_dilation(ink, iterations=1))
+        # Detect if sheet has an outer border frame before erasing straight frame lines (safe even if a view touches frame)
+        has_frame = False
+        for c in list(range(int(0.08 * w))) + list(range(int(0.92 * w), w)):
+            if ink[:, c].mean() > 0.45:
+                ink[:, max(0, c - 3):min(w, c + 4)] = False
+                has_frame = True
+        for r in list(range(int(0.08 * h))) + list(range(int(0.92 * h), h)):
+            if ink[r, :].mean() > 0.45:
+                ink[max(0, r - 3):min(h, r + 4)] = False
+                has_frame = True
+        my, mx = int(0.032 * h), int(0.028 * w)
+        ink[:my, :] = False
+        ink[h - my:, :] = False
+        ink[:, :mx] = False
+        ink[:, w - mx:] = False
+        if has_frame:
+            # Strip bottom-right title block and adjacent disclaimer boilerplate
+            ink[int(0.68 * h):, int(0.49 * w):] = False
+        lbl, n = ndi.label(ndi.binary_dilation(ink, iterations=2))
         if n > 0:
-            slices = ndi.find_objects(lbl)
             keep = ink.copy()
-            stripped_frame = False
-            for idx, sl in enumerate(slices, 1):
+            for idx, sl in enumerate(ndi.find_objects(lbl), 1):
                 if sl is None:
                     continue
                 sy, sx = sl
-                if (sx.stop - sx.start) > 0.70 * w and (sy.stop - sy.start) > 0.70 * h:
-                    keep[lbl == idx] = False
-                    stripped_frame = True
-            if stripped_frame:
-                for idx2, sl2 in enumerate(slices, 1):
-                    if sl2 is None:
-                        continue
-                    sy2, sx2 = sl2
-                    if (sx2.start > 0.52 * w and sy2.start > 0.76 * h
-                            and (sx2.stop - sx2.start) < 0.18 * w and (sy2.stop - sy2.start) < 0.08 * h):
-                        keep[lbl == idx2] = False
-            my, mx = int(0.025 * h), int(0.025 * w)
-            keep[:my, :] = False
-            keep[h - my:, :] = False
-            keep[:, :mx] = False
-            keep[:, w - mx:] = False
+                # Drop tiny isolated border-grid numbers/ticks near sheet perimeter
+                if (sx.stop - sx.start) < 0.025 * w and (sy.stop - sy.start) < 0.025 * h:
+                    if sx.start < 0.06 * w or sx.stop > 0.94 * w or sy.start < 0.06 * h or sy.stop > 0.94 * h:
+                        keep[lbl == idx] = False
             ys, xs = np.nonzero(keep)
             if len(xs) >= 50:
                 pad = int(round(pad_frac * max(int(xs.max() - xs.min()), int(ys.max() - ys.min())))) + 12
                 x0, y0 = max(0, int(xs.min()) - pad), max(0, int(ys.min()) - pad)
                 x1, y1 = min(w, int(xs.max()) + pad), min(h, int(ys.max()) + pad)
-                if (x1 - x0) * (y1 - y0) < 0.92 * w * h:
+                if (x1 - x0) * (y1 - y0) < 0.94 * w * h:
                     return im.crop((x0, y0, x1, y1))
     except ImportError:
         pass
@@ -350,9 +354,31 @@ def crop_drawing_sheet(im: Image.Image, pad_frac: float = 0.03, threshold: int =
     pad = int(round(pad_frac * max(h, w)))
     x0, y0 = max(0, ix0 + int(xs.min()) - pad), max(0, iy0 + int(ys.min()) - pad)
     x1, y1 = min(w, ix0 + int(xs.max()) + pad), min(h, iy0 + int(ys.max()) + pad)
-    if (x1 - x0) * (y1 - y0) >= 0.92 * w * h:
+    if (x1 - x0) * (y1 - y0) >= 0.94 * w * h:
         return im
     return im.crop((x0, y0, x1, y1))
+
+
+def _enhance_faint_strokes(im: Image.Image, scale: float = 1.0) -> Image.Image:
+    """Darken faint subpixel grey vector CAD exports (median non-white > 140) so 1-px lines survive downsampling.
+    SolidCraft sheets have median non-white == 0 (pure black) and are returned completely unchanged."""
+    arr = np.asarray(im.convert("L"))
+    nonwhite = arr[arr < 250]
+    if len(nonwhite) < 100 or float(np.percentile(nonwhite, 50)) <= 140.0:
+        return im
+    p10 = float(np.percentile(nonwhite, 10))
+    denom = max(252.0 - p10, 28.0)
+    strength = np.clip((252.0 - arr.astype(np.float32)) / denom, 0.0, 1.0) ** 0.65
+    out = np.clip(np.round(255.0 * (1.0 - 0.92 * strength)), 0, 255).astype(np.uint8)
+    if scale < 0.85:
+        try:
+            import scipy.ndimage as ndi
+            # Preserve 1-px darkened lines across LANCZOS downsampling without blurring text digits together
+            thin = ndi.minimum_filter(out, size=2)
+            out = np.where(out < 220, np.minimum(out, (0.55 * out + 0.45 * thin).astype(np.uint8)), out)
+        except ImportError:
+            pass
+    return Image.fromarray(np.stack([out, out, out], axis=-1), mode="RGB")
 
 
 def load_drawing(path, side=None, crop=False):
@@ -362,23 +388,58 @@ def load_drawing(path, side=None, crop=False):
         im = crop_drawing_sheet(im)
     side = side or DRAWING_SIDE or max(im.size)
     k = side / max(im.size)
+    im = _enhance_faint_strokes(im, scale=min(k, 1.0))
     if k < 1:
         im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
     return im
 
 
 def normalize_readout_line(raw: str) -> str:
-    """Clean a fine-tuned '# read: ...' model output into a single canonical '# read: ...' line."""
+    """Clean a fine-tuned '# read: ...' model output into a single canonical '# read: ...' line, removing runaway repeats."""
+    import re
+    line = ""
     for ln in (raw or "").splitlines():
         s = ln.strip().strip("`")
         if not s:
             continue
         if s.startswith("# read:"):
-            return s
+            line = s
+            break
         if s.startswith("read:"):
-            return "# " + s
-    first = (raw or "").strip().splitlines()[0].strip() if (raw or "").strip() else ""
-    return f"# read: {first}" if first else "# read:"
+            line = "# " + s
+            break
+    if not line:
+        first = (raw or "").strip().splitlines()[0].strip() if (raw or "").strip() else ""
+        line = f"# read: {first}" if first else "# read:"
+    body = line[len("# read:"):].strip()
+    if not body:
+        return "# read:"
+    clauses = []
+    for cl in body.split(";"):
+        cl = cl.strip()
+        if not cl:
+            continue
+        # Deduplicate runaway comma-item loops (keep up to 3 occurrences of identical items per clause)
+        items = [it.strip() for it in cl.split(",") if it.strip()]
+        if len(items) > 1:
+            head_m = re.match(r"^(size|dia|r|levels|from edge|from centre)\s+(.*)$", items[0])
+            prefix = (head_m.group(1) + " ") if head_m else ""
+            if head_m:
+                items[0] = head_m.group(2).strip()
+            kept, counts = [], {}
+            for it in items:
+                # Drop truncated trailing token ending in '.' or letter without number (from max_tokens cutoff)
+                if it is items[-1] and (it.endswith(".") or re.fullmatch(r"[xyz]|from|dia|r|all|\d+x", it)):
+                    continue
+                counts[it] = counts.get(it, 0) + 1
+                if counts[it] <= 3:
+                    kept.append(it)
+            if kept:
+                clauses.append(prefix + ", ".join(kept))
+        else:
+            if not cl.endswith("."):
+                clauses.append(cl)
+    return "# read: " + "; ".join(clauses) if clauses else "# read:"
 
 
 def run_reader_subprocess(reader_model: str, paths: list[str], side: int = 2048, crop: bool = True) -> list[str]:
@@ -410,7 +471,7 @@ def run_reader_subprocess(reader_model: str, paths: list[str], side: int = 2048,
             "llm = LLM(model=model, dtype='bfloat16', max_model_len=8192, limit_mm_per_prompt={'image': 1}, "
             "mm_processor_kwargs=vllm_mm_kwargs(side), gpu_memory_utilization=0.85, generation_config='vllm', seed=0); "
             "reqs = [{'prompt': txt, 'multi_modal_data': {'image': load_drawing(p, side, crop=crop)}} for p in paths]; "
-            "outs = llm.generate(reqs, SamplingParams(temperature=0.0, max_tokens=256, stop_token_ids=stop), use_tqdm=False); "
+            "outs = llm.generate(reqs, SamplingParams(temperature=0.0, repetition_penalty=1.06, max_tokens=256, stop_token_ids=stop), use_tqdm=False); "
             "fmt = normalize_readout_line if ro_mode else parse_reader_to_readout; "
             "pickle.dump([fmt(o.outputs[0].text) + '\\n' for o in outs], open(outp, 'wb'))"
         )

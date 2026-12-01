@@ -196,9 +196,12 @@ had memorized dataset scale and scored **11.1** true-size IoU (size correlation 
 had erased the base VLM's text reading (70 % -> 2 % recall). Fine-tuning a dedicated local 2B `# read:` reader from the
 base model (`vlm_reader_v1`, 400 steps, 90.5 % dimension F1) and feeding its read-out into `vlm_draw3` jumped
 random-size 1-answer true-size IoU from **8.2 -> 56.6** (log-size correlation **0.986**, median size error **3.3 %**),
-and Best-of-8 with a harmonic 3D-consensus + deterministic B-rep spec-consistency picker (`mm/spec_check.py`) reached
-**63.4 / 63.8** (99.5 % valid; +1.17 ± 0.46 over pure 3D consensus). Render best-of-9 on real Fusion 360 parts also
-reached **72.1 own IoU / 74.2 detail** (`vlm_grpo_self` + matched-downsample `render_matched`).
+and Best-of-8 combining 3D consensus, deterministic B-rep spec checking (`mm/spec_check.py`), and OCCT hidden-line view
+matching (`mm/hlr_check.py`) reached **64.4 / 64.8** (99.5 % valid; **+2.06 ± 0.48** over pure 3D consensus). Auditing
+all 49 external public CADGenBench generation tasks lifted official closed-manifold validity from 40.8 % greedy to
+**87.8 % (43/49)** with Best-of-8 while pinpointing three Mecado style gaps (flat-pattern sheet metal, ordinate dims,
+and section views). Render best-of-9 on real Fusion 360 parts reached **72.1 own IoU / 74.2 detail** (`vlm_grpo_self` +
+matched-downsample `render_matched`).
 
 ## Current standings (test set, own IoU %, all parts / novel parts)
 

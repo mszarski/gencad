@@ -25,10 +25,12 @@ def _centred(s):
 
 
 def pick(args):
-    """(gt_code or None, [codes][, picker]) -> dict with validity, agreement, spec scores, GT IoUs and the pick."""
+    """(gt_code or None, [codes][, picker[, png_path]]) -> dict with validity, agreement, spec, HLR, GT IoUs and pick."""
     gt_code, codes = args[0], args[1]
-    picker = args[2] if len(args) > 2 else "harmonic"
+    picker = args[2] if len(args) > 2 else "tri"
+    png_path = args[3] if len(args) > 3 else None
     from mm.cadquery_io import iou, run_cadquery
+    from mm.hlr_check import extract_sheet_views, hlr_score
     from mm.spec_check import harmonic_consensus_spec, spec_score
     sols = []
     for c in codes:
@@ -42,9 +44,20 @@ def pick(args):
     ro = next((c.splitlines()[0] for c in codes if c and c.lstrip().startswith("# read:")), "")
     specs = [spec_score(sols[i], ro)["total"] if (valid[i] and ro) else -1.0 for i in range(n)]
 
+    hlrs = [-1.0] * n
+    if png_path and os.path.exists(png_path) and any(valid):
+        try:
+            sv = extract_sheet_views(png_path)
+            hlrs = [hlr_score(sols[i], sv)["total"] if valid[i] else -1.0 for i in range(n)]
+        except Exception:  # noqa: BLE001
+            hlrs = [-1.0] * n
+
     if picker == "spec" and ro:
         agree = specs
         rank = [round(specs[i], 4) if valid[i] else -1.0 for i in range(n)]
+    elif picker == "hlr" and any(h >= 0 for h in hlrs):
+        agree = hlrs
+        rank = [round(hlrs[i], 4) if valid[i] else -1.0 for i in range(n)]
     else:
         A = np.zeros((n, n))
         for i in range(n):
@@ -55,13 +68,17 @@ def pick(args):
                     except Exception:  # noqa: BLE001
                         pass
         agree = [A[i].sum() / max(n - 1, 1) if valid[i] else -1.0 for i in range(n)]
-        if picker == "harmonic" and ro:
+        if picker == "tri" and ro and any(h >= 0 for h in hlrs):
+            rank = [round(0.70 * harmonic_consensus_spec(agree[i], specs[i]) + 0.30 * max(hlrs[i], 0.0), 4)
+                    if valid[i] else -1.0 for i in range(n)]
+        elif picker == "harmonic" and ro:
             rank = [round(harmonic_consensus_spec(agree[i], specs[i]), 4) if valid[i] else -1.0 for i in range(n)]
         else:
             rank = [round(agree[i], 6) if valid[i] else -1.0 for i in range(n)]
 
     best = max(range(n), key=lambda i: (rank[i], i == 0)) if any(valid) else 0
-    out = {"valid": valid, "agree": [float(x) for x in agree], "specs": [float(x) for x in specs], "pick": best}
+    out = {"valid": valid, "agree": [float(x) for x in agree], "specs": [float(x) for x in specs],
+           "hlr": [float(x) for x in hlrs], "pick": best}
     if gt_code:
         g = run_cadquery(gt_code)
         if g is None:
@@ -86,8 +103,8 @@ def main():
     ap.add_argument("--extra", default=None)
     ap.add_argument("--n", type=int, default=8)
     ap.add_argument("--temperature", type=float, default=0.8)
-    ap.add_argument("--picker", choices=["harmonic", "consensus", "spec"], default="harmonic",
-                    help="harmonic: H(consensus, B-rep spec) (default); spec: fast zero-boolean B-rep spec check only")
+    ap.add_argument("--picker", choices=["tri", "harmonic", "consensus", "spec", "hlr"], default="tri",
+                    help="tri: 0.7*H(consensus, spec) + 0.3*HLR (default); harmonic: H(consensus, spec); spec: B-rep spec only")
     ap.add_argument("--max_new_tokens", type=int, default=1536)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--crop", action="store_true", help="crop empty white margin for the CAD writer")
@@ -133,28 +150,38 @@ def main():
     from pebble import ProcessPool
     res = {}
     with ProcessPool(max_workers=usable_cpus(), max_tasks=50) as pool:
-        fs = [(u, pool.schedule(pick, args=((g, c, a.picker),), timeout=90)) for (u, _, g), c in zip(items, cands)]
+        fs = [(u, pool.schedule(pick, args=((g, c, a.picker, p),), timeout=120))
+              for (u, p, g), c in zip(items, cands)]
         for u, f in fs:
             try:
                 res[u] = f.result()
             except Exception:  # noqa: BLE001
                 res[u] = None
     R = [r for u, r in res.items() if r and "gt_iou" in r]
-    summ = {"n_parts": len(R), "n": a.n, "temperature": a.temperature,
+    summ = {"n_parts": len(R), "n": a.n, "temperature": a.temperature, "picker": a.picker}
+    if R:
+        summ.update({
             "greedy": round(100 * float(np.mean([r["gt_iou"][0] for r in R])), 1),
             "pick": round(100 * float(np.mean([r["gt_iou"][r["pick"]] for r in R])), 1),
             "oracle": round(100 * float(np.mean([max(r["gt_iou"]) for r in R])), 1),
             "greedy_valid": round(100 * float(np.mean([r["valid"][0] for r in R])), 1),
-            "pick_valid": round(100 * float(np.mean([r["valid"][r["pick"]] for r in R])), 1)}
-    d = np.array([r["gt_iou"][r["pick"]] - r["gt_iou"][0] for r in R])
-    summ["pick_minus_greedy"] = f"{100 * d.mean():+.1f} +- {100 * d.std() / np.sqrt(len(d)):.1f}"
-    by = {}
-    for u, r in res.items():
-        if r and "gt_iou" in r:
-            k = u.split("_")[0] if u.startswith(("g0", "gt", "g20", "real")) else "recode"
-            by.setdefault(k, []).append((r["gt_iou"][0], r["gt_iou"][r["pick"]]))
-    summ["by_source_greedy_pick"] = {k: [round(100 * float(np.mean([x[i] for x in v])), 1) for i in (0, 1)]
-                                     for k, v in by.items()}
+            "pick_valid": round(100 * float(np.mean([r["valid"][r["pick"]] for r in R])), 1),
+        })
+        d = np.array([r["gt_iou"][r["pick"]] - r["gt_iou"][0] for r in R])
+        summ["pick_minus_greedy"] = f"{100 * d.mean():+.1f} +- {100 * d.std() / np.sqrt(len(d)):.1f}"
+        by = {}
+        for u, r in res.items():
+            if r and "gt_iou" in r:
+                k = u.split("_")[0] if u.startswith(("g0", "gt", "g20", "real")) else "recode"
+                by.setdefault(k, []).append((r["gt_iou"][0], r["gt_iou"][r["pick"]]))
+        summ["by_source_greedy_pick"] = {k: [round(100 * float(np.mean([x[i] for x in v])), 1) for i in (0, 1)]
+                                         for k, v in by.items()}
+    else:
+        M = [r for u, r in res.items() if not u.startswith("x_") and r]
+        if M:
+            summ["n_no_gt"] = len(M)
+            summ["greedy_valid"] = round(100 * float(np.mean([r["valid"][0] for r in M])), 1)
+            summ["pick_valid"] = round(100 * float(np.mean([r["valid"][r["pick"]] for r in M])), 1)
     X = {u: r for u, r in res.items() if u.startswith("x_")}
     if X:
         summ["extra_valid_greedy_pick"] = [sum(bool(r and r["valid"][0]) for r in X.values()),

@@ -45,14 +45,18 @@ a base VLM with intact OCR can supply `# read: ...` directly to the CAD writer.
   precision) on `draw3_val`. Feeding its `# read:` output into `vlm_draw3` jumped single-answer true-size IoU from
   **8.2 → 56.6** (0.986 log-size correlation, 3.3 % median size error, 71.9 % within 5 %) and Best-of-8 3D consensus to
   62.3 / 62.6 true-size IoU.
-- **Deterministic B-rep spec-consistency picker (`mm/spec_check.py`, `bon_drawings.py --picker harmonic`):** checking
-  each candidate solid's OCCT surfaces (overall spans, full coaxial holes/shafts vs partial fillet arcs, step levels,
-  and hole offsets) against the `# read:` specification and taking the harmonic mean with 3D consensus (inspired by
-  arXiv:2611.02659 Eq. 4) lifts Best-of-8 to **63.4 / 63.8 true-size IoU** (**+1.17 ± 0.46** paired over pure consensus,
-  99.5 % valid); even `spec` alone (zero 3D booleans, ~100× faster) beats pure consensus at **63.2 / 63.5**.
+- **Deterministic B-rep spec + OCCT HLR view-matching picker (`mm/spec_check.py`, `mm/hlr_check.py`, `bon_drawings.py`):**
+  checking each candidate's OCCT surfaces against `# read:` (`harmonic`) lifts Best-of-8 to 63.4 / 63.8, and adding
+  OCCT `HLRBRep_Algo` hidden-line projection matched against the sheet's isometric and orthographic views (`tri`) reaches
+  **64.4 / 64.8 true-size IoU** (**+2.06 ± 0.48, 4.3σ** over pure 3D consensus; **+0.96 ± 0.33, 2.9σ** over `harmonic`).
+- **Audited all 49 public CADGenBench generation tasks (`results/cgb49_v1/`):** after normalizing faint anti-aliased
+  vector strokes (`mm/vlm_cad.py`), official closed-manifold validity (`analyze_step`) rose from **20/49 (40.8 %) greedy
+  to 43/49 (87.8 %) Best-of-8** (`44/49` CadQuery builds), with **0.60-0.65** log-size correlation and **37 %** median
+  diagonal error — pinpointing three missing drawing styles on external Mecado sheets: 2D flat-pattern sheet-metal bend
+  tables, ordinate/chain dimension stacks without explicit overall bbox dims, and hatched `SECTION` / `DETAIL` views.
 
 ## Not done yet
 
-Regenerating the full training set in Style v4 (`visible_hidden` + `tangent_edges: show`) and finishing writer SFT +
-abs-IoU GRPO to lift shape IoU back from ~59 to ~75+; full scoring on the 49 public CADGenBench tasks; section and
-detail views; a picker that redraws each candidate and compares it with the input sheet.
+Adding flat-pattern sheet-metal views, ordinate/chain dimensioning, and section/detail views to `make_drawing.py`, then
+regenerating the training set in Style v4 (`visible_hidden` + `tangent_edges: show`) and finishing writer SFT + abs-IoU
+GRPO to lift shape IoU back from ~59 to ~75+.

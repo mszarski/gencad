@@ -227,3 +227,30 @@ def test_spec_check_and_harmonic_picker():
     info_sp = pick((None, [no_holes, exact], "spec"))
     assert info_sp["pick"] == 1
 
+
+def test_hlr_check_and_faint_stroke_norm():
+    from mm.hlr_check import chamfer_f1, hlr_canvas
+    from mm.vlm_cad import load_drawing, normalize_readout_line
+
+    # Upright L-bracket (+Z flange at +X) vs upside-down (-Z flange at +X): identical bbox & spec, opposite HLR iso!
+    upright = cq.Workplane("XY").box(80, 50, 10).union(cq.Workplane("XY").transformed(offset=(35, 0, 25)).box(10, 50, 60)).val()
+    flipped = cq.Workplane("XY").box(80, 50, 10).union(cq.Workplane("XY").transformed(offset=(35, 0, -25)).box(10, 50, 60)).val()
+    c_up = hlr_canvas(upright, (1.0, -1.0, 1.0), (0.0, 0.0, 1.0))
+    c_fl = hlr_canvas(flipped, (1.0, -1.0, 1.0), (0.0, 0.0, 1.0))
+    assert c_up is not None and c_fl is not None
+    assert chamfer_f1(c_up, c_up) > 0.99
+    assert chamfer_f1(c_up, c_fl) < 0.75
+
+    # Faint grey strokes (230/255) are darkened while pure black SolidCraft strokes (0/255) remain untouched
+    faint = Image.new("RGB", (400, 300), (255, 255, 255))
+    arr = np.asarray(faint).copy()
+    arr[80:220, 100:102] = 230
+    arr[80:82, 100:300] = 230
+    out_faint = np.asarray(load_drawing(Image.fromarray(arr), side=300, crop=False).convert("L"))
+    assert out_faint.min() < 120
+
+    assert normalize_readout_line("# read: size 50 x 50 x 10; dia 2x 3.0, 2x 3.0, 2x 3.0, 2x 3.0, 2x 3.") == (
+        "# read: size 50 x 50 x 10; dia 2x 3.0, 2x 3.0, 2x 3.0"
+    )
+
+
