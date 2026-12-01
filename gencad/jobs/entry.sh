@@ -21,7 +21,7 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 # that read the host CPU count (OpenBLAS: 128 threads per worker) exhausted the job's thread limit
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 RAYON_NUM_THREADS=1
 cp -r /code /app && cd /app
-if [[ "${LIGHT:-0}" == "1" ]]; then pip install -q pandas pyarrow numpy pebble; else pip install -q -r jobs/requirements-job.txt; fi
+if [[ "${LIGHT:-0}" == "1" ]]; then pip install -q pandas pyarrow numpy pebble scipy pillow; else pip install -q -r jobs/requirements-job.txt; fi
 if [[ "${OCC:-0}" == "1" ]]; then conda install -y -q -c conda-forge pythonocc-core=7.9.0; fi
 mkdir -p data /work/data /work/ckpt /work/emb /work/results
 rm -rf results && ln -s /work/results results

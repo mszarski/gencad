@@ -154,10 +154,11 @@ def revision_text(prompt, attempt, error=None, features=None):
             "Write the corrected program (or repeat it if it is already right).")
 
 
-def encode_batch(processor, images, prompts, targets=None):
+def encode_batch(processor, images, prompts, targets=None, mask_readout=False):
     """images: list of PIL or None; prompts: list of str or None; targets: list of program texts (training) or None
-    (generation). Returns processor tensors (left padded), with `labels` masking everything but the target.
-    A plain function so DataLoader workers can run it."""
+    (generation). Returns processor tensors (left padded), with `labels` masking everything but the target (and, when
+    `mask_readout=True`, also masking a leading `# read: ...\\n` prefix so writer SFT conditions on prefilled dimensions
+    without penalising the CAD writer for reading sheet digits). A plain function so DataLoader workers can run it."""
     tok = processor.tokenizer
     texts, prompt_texts, ims = [], [], []
     for k, (im, p) in enumerate(zip(images, prompts)):
@@ -186,6 +187,11 @@ def encode_batch(processor, images, prompts, targets=None):
             if start is None:
                 n = len(tok(t + tok.eos_token, add_special_tokens=False)["input_ids"])
                 start = labels.shape[1] - n
+            if mask_readout and isinstance(t, str) and t.startswith("# read:") and "\n" in t:
+                for pos in range(start, len(row)):
+                    if "\n" in tok.decode(row[start: pos + 1]):
+                        start = pos + 1
+                        break
             labels[i, :start] = -100
         enc["labels"] = labels
     return enc

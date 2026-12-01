@@ -63,11 +63,13 @@ class Samples(Dataset):
 
 
 class Collate:
-    def __init__(self, processor):
+    def __init__(self, processor, mask_readout=False):
         self.processor = processor
+        self.mask_readout = mask_readout
 
     def __call__(self, batch):
-        return encode_batch(self.processor, [b[0] for b in batch], [b[1] for b in batch], [b[2] for b in batch])
+        return encode_batch(self.processor, [b[0] for b in batch], [b[1] for b in batch], [b[2] for b in batch],
+                            mask_readout=self.mask_readout)
 
 
 def evaluate_modes(vlm, uids, img_dir, img_ids, text_index, modes, bs=32, max_new_tokens=1024):

@@ -278,4 +278,52 @@ def test_style_v5_chain_and_sheet_readout():
     assert spec_score(sh, "# read: chain x 40.0+60.0; dia 2x 6.0")["size"] > 0.99
 
 
+def test_encode_batch_mask_readout():
+    import torch
+    from mm.vlm_cad import encode_batch
+
+    class _CharTok:
+        eos_token = "\x03"
+
+        def encode(self, s, add_special_tokens=False):
+            return [ord(c) for c in s]
+
+        def decode(self, ids):
+            return "".join(chr(i) for i in ids if i >= 0)
+
+        def __call__(self, s, add_special_tokens=False):
+            return {"input_ids": self.encode(s)}
+
+    class _DummyProc:
+        tokenizer = _CharTok()
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+            return "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+
+        def __call__(self, text, images=None, return_tensors="pt", padding=True):
+            rows = [[ord(c) for c in s] for s in text]
+            mx = max(len(r) for r in rows)
+            ids = [[0] * (mx - len(r)) + r for r in rows]
+            mask = [[0] * (mx - len(r)) + [1] * len(r) for r in rows]
+            return {"input_ids": torch.tensor(ids, dtype=torch.long),
+                    "attention_mask": torch.tensor(mask, dtype=torch.long)}
+
+    proc = _DummyProc()
+    t_draw = "# read: chain x 40.0+60.0; size 100.0 x 50.0 x 12.0\nimport cadquery as cq\nr = 1"
+    t_empty_ro = "# read:\nimport cadquery as cq\nr = 2"
+    t_render = "import cadquery as cq\nr = 3"
+
+    enc_masked = encode_batch(proc, [None, None, None], ["p1", "p2", "p3"],
+                              [t_draw, t_empty_ro, t_render], mask_readout=True)
+    for k, expected in enumerate(["import cadquery as cq\nr = 1\x03",
+                                  "import cadquery as cq\nr = 2\x03",
+                                  "import cadquery as cq\nr = 3\x03"]):
+        unmasked = [i for i in enc_masked["labels"][k].tolist() if i != -100]
+        assert proc.tokenizer.decode(unmasked) == expected
+
+    enc_unmasked = encode_batch(proc, [None], ["p1"], [t_draw], mask_readout=False)
+    unmasked0 = [i for i in enc_unmasked["labels"][0].tolist() if i != -100]
+    assert proc.tokenizer.decode(unmasked0) == t_draw + "\x03"
+
+
 

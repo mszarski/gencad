@@ -57,7 +57,7 @@ class Samples(Dataset):
             if d.get("readout_only"):
                 return load_drawing(d["drawing"], d["side"], crop=do_crop), READOUT_ONLY_PROMPT, d["readout"]
             if d.get("readout"):                      # read the sheet first, then write the program
-                code = d["readout"] + "\n" + code
+                code = d["readout"] + "\n" + code.lstrip("\r\n")
             return load_drawing(d["drawing"], d["side"], crop=do_crop), DRAWING_PROMPT, code
         if len(self.items[i]) > 3:
             views, prompt = self.items[i][3]
@@ -181,6 +181,9 @@ def main():
     ap.add_argument("--drawing_side", type=int, default=2048, help="longest side of drawing inputs in px")
     ap.add_argument("--readout", action="store_true", help="drawing targets start with a '# read: ...' line listing "
                     "the sheet's dimensions (needs drawings.parquet with a decimals column)")
+    ap.add_argument("--mask_readout", action="store_true",
+                    help="with --readout (writer SFT): keep '# read: ...\\n' as prefilled assistant context but mask "
+                         "its tokens in labels so loss is computed only on the CadQuery program")
     ap.add_argument("--readout_only", action="store_true",
                     help="train a dedicated drawing-dimension reader: input sheet -> single '# read: ...' line only")
     ap.add_argument("--val_drawings", default=None, help="validation drawings dir (drawings.parquet + PNGs) for readout eval")
@@ -306,7 +309,7 @@ def main():
         ro = ([dims_readout(x, int(k)) for x, k in zip(dp.dims, dp.decimals)] if a.readout and "decimals" in dp
               else [None] * len(dp))
         bn = os.path.basename(os.path.normpath(d)).lower()
-        grp = "real" if "real" in bn else ("gen" if "gen" in bn else "recode")
+        grp = "real" if "real" in bn else ("gen" if ("gen" in bn or "sheet" in bn) else "recode")
         chunk = [(None, c, None, {"drawing": os.path.join(d, f), "side": a.drawing_side, "readout": r,
                                   "readout_only": a.readout_only, "crop_p": a.crop_drawings_p})
                  for c, f, r in zip(dp.code, dp.png, ro) if (not a.readout_only or r)]
@@ -515,8 +518,8 @@ def main():
     sampler = WeightedRandomSampler(torch.as_tensor(w, dtype=torch.double), num_samples=a.steps * a.bs * a.accum,
                                     replacement=True)
     loader = DataLoader(ds, batch_size=a.bs, sampler=sampler, num_workers=a.workers, drop_last=True,
-                        collate_fn=Collate(vlm.processor), pin_memory=True, persistent_workers=a.workers > 0,
-                        worker_init_fn=_seed_worker)
+                        collate_fn=Collate(vlm.processor, mask_readout=a.mask_readout and not a.readout_only),
+                        pin_memory=True, persistent_workers=a.workers > 0, worker_init_fn=_seed_worker)
     vlm.model.train()
     step, micro, t0, acc_loss = 0, 0, time.time(), 0.0
     for enc in loader:
@@ -546,7 +549,8 @@ def main():
             else:
                 save(step)
                 evaluate(step)
-                evaluate_readout(step)
+                if a.readout_only:
+                    evaluate_readout(step)
         if step >= a.steps:
             break
     print(f"[done] {out}/model", flush=True)
