@@ -270,18 +270,31 @@ class VLMCad:
 def dims_readout(dims, decimals=1):
     """One comment line listing what a drawing's dimensions say (from scripts/make_drawing.py records), written before
     the program so the model first reads the sheet, then builds from those numbers:
-    '# read: size 120.0 x 80.0 x 25.0; dia 40.0, 4x 6.0; r 5.0, all 2.5; levels z 8.0; from edge x 15.0, y 30.0'."""
+    '# read: chain x 42.5+36.2; size 78.7 x 80.0 x 25.0; sheet t 2.5, bends -90, 90, r 1.2; dia 4x 6.0; ...'."""
     import json as _j
     if isinstance(dims, str):
         dims = _j.loads(dims)
     f = lambda v: f"{v:.{decimals}f}"
-    ov = {r["axis"]: f(r["value"]) for r in dims if r.get("kind") == "overall" and "axis" in r}
     parts = []
+    # Emit printed chain segments BEFORE `size` so causal left-to-right decoding sums them naturally into overall size
+    ch = [f"{r['axis']} " + "+".join(f(s) for s in r["segments"])
+          for r in dims if r.get("kind") == "chain_overall" and r.get("segments")]
+    if ch:
+        parts.append("chain " + ", ".join(ch))
+    ov = {r["axis"]: f(r["value"]) for r in dims if r.get("kind") in ("overall", "chain_overall") and "axis" in r}
     if ov:
         if all(a in ov for a in "xyz"):
             parts.append("size " + " x ".join(ov[a] for a in "xyz"))
         else:
             parts.append("size " + ", ".join(f"{a} {ov[a]}" for a in "xyz" if a in ov))
+    for r in dims:
+        if r.get("kind") == "sheet_metal":
+            sm = [f"t {r['thickness']:g}"]
+            if r.get("bends"):
+                sm.append("bends " + " ".join(f"{b:g}" for b in r["bends"]))
+            if r.get("bend_radius") is not None:
+                sm.append(f"r {r['bend_radius']:g}")
+            parts.append("sheet " + ", ".join(sm))
     dia = [(f"{r['count']}x " if r.get("count", 1) > 1 else "") + f(r["value"]) for r in dims if r.get("kind") == "diameter"]
     if dia:
         parts.append("dia " + ", ".join(dia))
@@ -422,7 +435,7 @@ def normalize_readout_line(raw: str) -> str:
         # Deduplicate runaway comma-item loops (keep up to 3 occurrences of identical items per clause)
         items = [it.strip() for it in cl.split(",") if it.strip()]
         if len(items) > 1:
-            head_m = re.match(r"^(size|dia|r|levels|from edge|from centre)\s+(.*)$", items[0])
+            head_m = re.match(r"^(chain|size|sheet|dia|r|levels|from edge|from centre)\s+(.*)$", items[0])
             prefix = (head_m.group(1) + " ") if head_m else ""
             if head_m:
                 items[0] = head_m.group(2).strip()

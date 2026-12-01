@@ -128,14 +128,48 @@ def choose_dims(shape, rng, max_circles=8, max_arcs=3, max_levels=2, max_per_cen
             if abs(cen[axis] + r - hi[axis]) <= 2 * tol:
                 cyl.setdefault((axis, 1), (k, fp))
 
+    levels = {0: set(), 1: set(), 2: set()}          # flat faces square to an axis, strictly inside the part
+    for f in shape.Faces():
+        if f.geomType() != "PLANE":
+            continue
+        try:
+            nrm = np.array(f.normalAt().toTuple())
+            c = np.array(f.Center().toTuple())
+        except Exception:  # noqa: BLE001
+            continue
+        k = int(np.argmax(np.abs(nrm)))
+        if abs(abs(nrm[k]) - 1) < 1e-6 and min(c[k] - lo[k], hi[k] - c[k]) > 0.02 * span[k]:
+            levels[k].add(q_val(c[k], rad_quantum))
+
     axes = {0: ("Front", "horizontal"), 2: ("Front", "vertical"), 1: ("Right of Front", "horizontal")}
+    chained_axes = set()
     for axis, (view, d) in axes.items():
         if span[axis] <= 1e-5 * smax:
             continue
         a, b = corner(axis, 0), corner(axis, 1)
         rec = {"kind": "overall", "axis": "xyz"[axis], "value": float(span[axis])}
         if a is not None and b is not None:
-            out.append((view, {"linear": {"a": a.tolist(), "b": b.tolist(), "direction": d}}, rec))
+            # Style v5: on ~45% of axes with interior steps, omit the explicit overall callout in favor of a chain stack
+            cands_L = sorted(L for L in levels[axis] if min(L - lo[axis], hi[axis] - L) > 0.08 * span[axis])
+            mid_pts, mid_vals = [], [float(lo[axis])]
+            if cands_L and rng.random() < 0.45:
+                for L in cands_L:
+                    if L - mid_vals[-1] >= 0.08 * span[axis] and hi[axis] - L >= 0.08 * span[axis] and len(mid_pts) < 3:
+                        on = verts[np.abs(verts[:, axis] - L) <= max(2 * tol, rad_quantum * 2)]
+                        if len(on):
+                            pt_m = on[np.argmin(np.linalg.norm(on - lo, axis=1))]
+                            mid_pts.append(pt_m.tolist())
+                            mid_vals.append(float(pt_m[axis]))
+            if mid_pts:
+                mid_vals.append(float(hi[axis]))
+                segs = [round(mid_vals[i + 1] - mid_vals[i], 4) for i in range(len(mid_vals) - 1)]
+                lin_fb = {"linear": {"a": a.tolist(), "b": b.tolist(), "direction": d}}
+                out.append((view, {"chain": {"points": [a.tolist(), *mid_pts, b.tolist()], "direction": d}},
+                            {"kind": "chain_overall", "axis": "xyz"[axis], "value": float(span[axis]),
+                             "segments": segs, "_fallback_linear": lin_fb}))
+                chained_axes.add(axis)
+            else:
+                out.append((view, {"linear": {"a": a.tolist(), "b": b.tolist(), "direction": d}}, rec))
         elif axis in big:                            # a round part: the edge-on circle's line, in a view that sees it so
             k, pt = big[axis]
             v2 = next((v for v, (look, h, vv) in VIEWS.items() if look != k and look != axis and axis in (h, vv)), None)
@@ -150,19 +184,9 @@ def choose_dims(shape, rng, max_circles=8, max_arcs=3, max_levels=2, max_per_cen
                 out.append((v2, {"silhouettes": {"a": {"face": list(cyl[(axis, 0)][1]), "side": "far"},
                                                  "b": {"face": list(cyl[(axis, 1)][1]), "side": "far"},
                                                  "direction": dd}}, rec))
-    levels = {0: set(), 1: set(), 2: set()}          # flat faces square to an axis, strictly inside the part
-    for f in shape.Faces():
-        if f.geomType() != "PLANE":
-            continue
-        try:
-            nrm = np.array(f.normalAt().toTuple())
-            c = np.array(f.Center().toTuple())
-        except Exception:  # noqa: BLE001
-            continue
-        k = int(np.argmax(np.abs(nrm)))
-        if abs(abs(nrm[k]) - 1) < 1e-6 and min(c[k] - lo[k], hi[k] - c[k]) > 0.02 * span[k]:
-            levels[k].add(q_val(c[k], rad_quantum))
     for axis, (view, d) in axes.items():
+        if axis in chained_axes:
+            continue
         L_ = sorted(levels[axis])
         rng.shuffle(L_)
         for L in L_[:max_levels]:
@@ -244,7 +268,7 @@ def choose_dims(shape, rng, max_circles=8, max_arcs=3, max_levels=2, max_per_cen
 
 
 def _slots(keep):
-    """-> per dimension its index among the same-view dims of its family (linear: per direction; radial)."""
+    """-> per dimension its index among the same-view dims of its family (linear/chain: per direction; radial)."""
     seen, out = {}, []
     for v, kind, _ in keep:
         fam = (v, "radial") if "radial" in kind else (v, next(iter(kind.values())).get("direction", "aligned"))
@@ -266,6 +290,112 @@ def _place(view_id, kind, rec, i, decimals):
     if rec.get("count", 1) > 1:
         p["override_text"] = f"{rec['count']}X \u00d8{rec['value']:.{decimals}f}"
     return p
+
+
+def _pick_iso_scale(max_model_mm: float, avail_paper_mm: float) -> str:
+    presets = [(5.0, "5:1"), (2.0, "2:1"), (1.0, "1:1"), (0.5, "1:2"), (0.2, "1:5"), (0.1, "1:10")]
+    for fac, txt in presets:
+        if max_model_mm * fac <= avail_paper_mm:
+            return txt
+    return "1:20"
+
+
+def _has_sheet_bend_signature(shape) -> bool:
+    """Fast (<0.5 ms) B-rep pre-check for concentric inner/outer bend cylinders before calling SolidCraft sheet.recognize."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    cyls = []
+    faces = shape.Faces()
+    if len(faces) > 120:
+        return False
+    for f in faces:
+        if f.geomType() != "CYLINDER":
+            continue
+        try:
+            cy = BRepAdaptor_Surface(f.wrapped).Cylinder()
+            du = abs(BRepAdaptor_Surface(f.wrapped).LastUParameter() - BRepAdaptor_Surface(f.wrapped).FirstUParameter())
+            if 0.35 <= du <= 2.8:
+                cyls.append((np.array(cy.Location().Coord()), np.array(cy.Axis().Direction().Coord()), float(cy.Radius())))
+        except Exception:  # noqa: BLE001
+            pass
+    for i in range(len(cyls)):
+        c1, a1, r1 = cyls[i]
+        for j in range(i + 1, len(cyls)):
+            c2, a2, r2 = cyls[j]
+            if abs(abs(np.dot(a1, a2)) - 1.0) < 1e-3:
+                d_perp = np.linalg.norm((c2 - c1) - np.dot(c2 - c1, a1) * a1)
+                if d_perp < 1e-2 and 0.4 <= abs(r2 - r1) <= 25.0:
+                    return True
+    return False
+
+
+def _try_flat_pattern_sheet(cli, step, shape, dims, rng, tmp):
+    """Style v5 Upgrade 3: build a 2D flat-pattern + folded orthographic + top-right shaded iso sheet with bend notes."""
+    o0 = _run(cli, [{"command": "file.insert_step", "params": {"path": os.path.abspath(step)}}], tmp, "sm_ins")
+    if not isinstance(o0, list) or not o0[0].get("bodies"):
+        return None
+    bname = o0[0]["bodies"][0]
+    sc = os.path.join(tmp, "sm.sc")
+    o_sm = _run(cli, [
+        {"command": "file.insert_step", "params": {"path": os.path.abspath(step)}},
+        {"command": "sheet.recognize", "params": {"body": bname, "new_rule": "auto_sm"}},
+        {"command": "sheet.flat_pattern", "params": {}},
+        {"command": "drawing.create", "params": {"standard_views": False, "units": "mm",
+                                                 "projection": rng.choice(["first", "third"]),
+                                                 "first_sheet_paper": {"size": {"standard": "a2"},
+                                                                       "orientation": "landscape"}}},
+    ], tmp, "sm_rec", ("--save", sc))
+    if not isinstance(o_sm, list):
+        return None
+    fp = o_sm[2]
+    bends = fp.get("bends") or []
+    if not bends:
+        return None
+    dr = o_sm[-1]
+    sh_name = dr["sheets"][0]["name"]
+    bb = shape.BoundingBox()
+    flat_sz = fp.get("flat_size_mm") or [bb.xlen, bb.ylen, bb.zlen]
+    sc_flat = _pick_iso_scale(max(float(flat_sz[0]), float(flat_sz[1])), 210.0)
+    sc_fold = _pick_iso_scale(max(bb.xlen, bb.ylen, bb.zlen), 130.0)
+    iso_dir = rng.choice(["iso", "iso_front_left"])
+    sc2 = os.path.join(tmp, "sm_v.sc")
+    o_v = _run(cli, [
+        {"command": "drawing.open", "params": {"drawing": dr["id"]}},
+        {"command": "drawing.view.flat", "params": {"sheet": sh_name, "scale": sc_flat, "position_mm": [175.0, 290.0]}},
+        {"command": "drawing.view.base", "params": {"sheet": sh_name, "view": "front", "scale": sc_fold,
+                                                    "position_mm": [145.0, 120.0],
+                                                    "visual_style": "visible_hidden", "tangent_edges": "show"}},
+        {"command": "drawing.view.base", "params": {"sheet": sh_name, "view": "right", "scale": sc_fold,
+                                                    "position_mm": [305.0, 120.0],
+                                                    "visual_style": "visible_hidden", "tangent_edges": "show"}},
+        {"command": "drawing.view.base", "params": {"sheet": sh_name, "view": iso_dir, "scale": sc_fold,
+                                                    "position_mm": [465.0, 295.0],
+                                                    "visual_style": "shaded_visible", "tangent_edges": "show"}},
+        {"command": "drawing.inspect", "params": {}},
+    ], tmp, "sm_views", ("--in", sc, "--save", sc2))
+    if not isinstance(o_v, list):
+        return None
+    dr_full = o_v[-1]
+    views = dr_full["sheets"][0]["views"]
+    vid = {}
+    for v in views:
+        lbl = str(v.get("label", "")).lower()
+        if v["kind"] == "base" and lbl == "front":
+            vid["Front"] = v["id"]
+        elif v["kind"] == "base" and lbl == "right":
+            vid["Right of Front"] = v["id"]
+    t_mm = round(float(fp.get("thickness", 2.0)), 2)
+    bend_lines = [f"ALL MEASUREMENTS MM", f"SHEET THICKNESS {t_mm:g}"]
+    bend_angs = []
+    for b in bends[:6]:
+        ang = round(float(b["angle_deg"]), 1)
+        rad = round(float(b["radius"]), 2)
+        d_str = str(b.get("direction", "up")).upper()
+        bend_lines.append(f"BEND {b['bend']}: {d_str} {ang:g}\u00b0 R{rad:g}")
+        bend_angs.append(ang if d_str == "UP" else -ang)
+    sm_rec = {"kind": "sheet_metal", "thickness": t_mm, "bends": bend_angs,
+              "bend_radius": round(float(bends[0]["radius"]), 2)}
+    return {"sc": sc2, "dr_id": dr["id"], "sheet_name": sh_name, "vid": vid, "paper": "a2",
+            "extra_note": "\n".join(bend_lines), "sm_rec": sm_rec}
 
 
 def make(args):
@@ -291,37 +421,93 @@ def _make(args, paper=None):
             step = os.path.join(tmp, f"{name}.step")
             cq.exporters.export(cq.Workplane().add(shape), step)
         dims = choose_dims(shape, rng)
-        sc = os.path.join(tmp, "d.sc")
-        paper = paper or rng.choices(["a3", "a2", "a4"], weights=[0.55, 0.25, 0.20])[0]
+
+        # Style v5 Upgrade 3: 2D flat-pattern + bend-table sheet for constant-thickness bent sheet metal (~65% rate)
+        sm_info = None
+        if paper is None and rng.random() < 0.65 and _has_sheet_bend_signature(shape):
+            sm_info = _try_flat_pattern_sheet(cli, step, shape, dims, rng, tmp)
+
+        extra_cmds = []
+        sm_records = []
+        if sm_info is not None:
+            paper = sm_info["paper"]
+            sc = sm_info["sc"]
+            dr_id = sm_info["dr_id"]
+            sheet_name = sm_info["sheet_name"]
+            vid = sm_info["vid"]
+            iso_id = None
+            sm_records.append(sm_info["sm_rec"])
+            extra_cmds.append({"command": "drawing.note.add",
+                               "params": {"anchor": {"sheet": sheet_name}, "content": sm_info["extra_note"],
+                                          "at": [35.0, 185.0], "cap_mm": 3.4}})
+        else:
+            sc = os.path.join(tmp, "d.sc")
+            paper = paper or rng.choices(["a2", "a3", "a4"], weights=[0.45, 0.40, 0.15])[0]
+            o = _run(cli, [{"command": "file.insert_step", "params": {"path": os.path.abspath(step)}},
+                           {"command": "drawing.create", "params": {
+                               "standard_views": True, "units": "mm", "projection": rng.choice(["first", "third"]),
+                               "first_sheet_paper": {"size": {"standard": paper}, "orientation": "landscape"}}},
+                           {"command": "drawing.scene", "params": {"sheet": "Sheet 1"}}],
+                     tmp, "p1", ("--save", sc))
+            if isinstance(o, dict):
+                return {"name": name, "error": str(o.get("error"))[:200]}
+            dr = o[1]
+            dr_id = dr["id"]
+            sheet = dr["sheets"][0]
+            sheet_name = sheet["name"]
+            vid, iso_id = {}, None
+            for v in sheet["views"]:
+                lbl = str(v.get("label", "")).lower()
+                if v["kind"] == "base" and lbl.startswith("iso"):
+                    iso_id = v["id"]
+                elif v["kind"] == "base":
+                    vid["Front"] = v["id"]
+                elif v.get("side") in ("above", "below"):
+                    vid["Above Front"] = v["id"]
+                elif v.get("side") in ("left", "right"):
+                    vid["Right of Front"] = v["id"]
+
+            # Style v5 Upgrade 2: hatched SECTION A-A and zoomed DETAIL B views in open right-half sheet space
+            scene_views = o[-1].get("views", []) if isinstance(o[-1], dict) else []
+            vx_max = max((float(sv["boundary_mm"]["max"][0]) for sv in scene_views if "boundary_mm" in sv), default=280.0)
+            w_mm, h_mm = {"a2": (594.0, 420.0), "a3": (420.0, 297.0), "a4": (297.0, 210.0)}[paper]
+            bb = shape.BoundingBox()
+            if vx_max + 115.0 < w_mm - 20.0:
+                rx_place = round(0.5 * (vx_max + 25.0 + w_mm - 25.0), 1)
+                sec_parent = vid.get("Above Front") or vid.get("Front")
+                if sec_parent and len(shape.Faces()) >= 7 and rng.random() < 0.42:
+                    half_w = round(0.62 * max(bb.xlen, 10.0), 2)
+                    sec_cmd = {"command": "drawing.view.section", "params": {
+                        "parent": sec_parent,
+                        "line": {"kind": "full", "points": [[-half_w, 0.0], [half_w, 0.0]],
+                                 "arrows": rng.choice(["left", "right"])},
+                        "place": {"at": [rx_place, round(0.70 * h_mm, 1)]},
+                    }}
+                    sc_sec = os.path.join(tmp, "d_sec.sc")
+                    if isinstance(_run(cli, [{"command": "drawing.open", "params": {"drawing": dr_id}}, sec_cmd],
+                                       tmp, "p_sec", ("--in", sc, "--save", sc_sec)), list):
+                        sc = sc_sec
+                if "Front" in vid and rng.random() < 0.25:
+                    det_r = round(0.20 * max(bb.xlen, bb.zlen, 10.0), 2)
+                    det_cmd = {"command": "drawing.view.detail", "params": {
+                        "parent": vid["Front"],
+                        "boundary": {"circle": {"centre": [round(0.18 * bb.xlen, 2), 0.0], "radius": det_r}},
+                        "place": {"at": [rx_place, round(0.38 * h_mm, 1)]},
+                    }}
+                    sc_det = os.path.join(tmp, "d_det.sc")
+                    if isinstance(_run(cli, [{"command": "drawing.open", "params": {"drawing": dr_id}}, det_cmd],
+                                       tmp, "p_det", ("--in", sc, "--save", sc_det)), list):
+                        sc = sc_det
+
         width_mm = {"a2": 594, "a3": 420, "a4": 297}[paper]
         dpi = dpi or int(round(2800 / (width_mm / 25.4)))            # higher base DPI before cropping
-        o = _run(cli, [{"command": "file.insert_step", "params": {"path": os.path.abspath(step)}},
-                       {"command": "drawing.create", "params": {
-                           "standard_views": True, "units": "mm", "projection": rng.choice(["first", "third"]),
-                           "first_sheet_paper": {"size": {"standard": paper}, "orientation": "landscape"}}}],
-                 tmp, "p1", ("--save", sc))
-        if isinstance(o, dict):
-            return {"name": name, "error": str(o.get("error"))[:200]}
-        dr = o[-1]
-        sheet = dr["sheets"][0]
-        vid, iso_id = {}, None
-        for v in sheet["views"]:
-            lbl = str(v.get("label", "")).lower()
-            if v["kind"] == "base" and lbl.startswith("iso"):
-                iso_id = v["id"]
-            elif v["kind"] == "base":
-                vid["Front"] = v["id"]
-            elif v.get("side") in ("above", "below"):
-                vid["Above Front"] = v["id"]
-            elif v.get("side") in ("left", "right"):
-                vid["Right of Front"] = v["id"]
         notes = [d for d in dims if d[0] == "NOTE"]
         vals = [rec["value"] for v, _, rec in dims if v != "NOTE"]
         decimals = 0 if vals and all(abs(x - round(x)) < 0.01 for x in vals) else rng.choices([1, 2], [0.7, 0.3])[0]
         keep = [[v, dict(kind), dict(rec)] for v, kind, rec in dims if v in vid]
         png = os.path.abspath(os.path.join(out_dir, f"{name}.png"))
         style_cmds = []
-        if "Front" in vid:
+        if sm_info is None and "Front" in vid:
             style_cmds.append({"command": "drawing.view.edit",
                                "params": {"view": vid["Front"], "set": {"visual_style": "visible_hidden",
                                                                         "tangent_edges": "show"}}})
@@ -330,15 +516,16 @@ def _make(args, paper=None):
                                "params": {"view": iso_id, "set": {"visual_style": "shaded_visible",
                                                                   "tangent_edges": "show"}}})
         n_pre = 1 + len(style_cmds)
-        for _ in range(16):                          # drop or swap refused dimensions one at a time
-            cmds = [{"command": "drawing.open", "params": {"drawing": dr["id"]}}, *style_cmds]
+        for _ in range(18):                          # drop or swap refused dimensions one at a time
+            cmds = [{"command": "drawing.open", "params": {"drawing": dr_id}}, *style_cmds]
             cmds += [{"command": "drawing.dimension.add", "params": _place(vid[v], kind, rec, sl, decimals)}
                      for (v, kind, rec), sl in zip(keep, _slots(keep))]
+            cmds += extra_cmds
             cmds += [{"command": "drawing.note.add", "params": {
-                "anchor": {"sheet": sheet["name"]}, "content": txt, "at": [25, 45 + 8 * j], "cap_mm": 3.5}}
+                "anchor": {"sheet": sheet_name}, "content": txt, "at": [25, 45 + 8 * j], "cap_mm": 3.5}}
                 for j, (_, txt, _) in enumerate(notes)]
             cmds += [{"command": "drawing.export", "params": {"format": "png", "path": png, "dpi": dpi,
-                                                              "sheet": sheet["name"]}}]
+                                                              "sheet": sheet_name}}]
             o = _run(cli, cmds, tmp, "p2", ("--in", sc))
             if not isinstance(o, dict):
                 break
@@ -347,9 +534,13 @@ def _make(args, paper=None):
             if not (0 <= idx < len(keep)):
                 return {"name": name, "error": str(o.get("error"))[:200]}
             alts = keep[idx][2].get("_alt_edges") or []
+            fb_lin = keep[idx][2].get("_fallback_linear")
             if alts and "radial" in keep[idx][1]:         # try another hole in the same NX pattern before dropping!
                 nxt_edge = alts.pop(0)
                 keep[idx][1] = {"radial": {**keep[idx][1]["radial"], "edge": nxt_edge}}
+            elif fb_lin and "chain" in keep[idx][1]:      # fall back from chain stack to direct overall linear dim!
+                keep[idx][1] = fb_lin
+                keep[idx][2] = {"kind": "overall", "axis": keep[idx][2]["axis"], "value": keep[idx][2]["value"]}
             else:
                 keep.pop(idx)
         else:
@@ -360,8 +551,9 @@ def _make(args, paper=None):
             im = crop_drawing_sheet(Image.open(png).convert("RGB"))
             im.save(png, optimize=True)
     clean_dims = [{**{k: val for k, val in rec.items() if not k.startswith("_")}, "view": v}
-                  for v, _, rec in keep + notes]
-    return {"name": name, "dims": clean_dims, "n_tried": len(dims), "paper": paper, "decimals": decimals}
+                  for v, _, rec in keep + notes] + [{**r, "view": "SHEET"} for r in sm_records]
+    return {"name": name, "dims": clean_dims, "n_tried": len(dims), "paper": paper, "decimals": decimals,
+            "sheet_metal": bool(sm_records)}
 
 
 def main():

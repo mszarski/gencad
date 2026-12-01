@@ -1080,11 +1080,19 @@ detail < 0.8. Use detail alongside own IoU from now on; RL reward planned as 0.6
   20 %). Three clear domain gaps identified before `vlm_draw4` retraining: (1) 2D flat-pattern sheet-metal bend drawings
   with `"BEND ANGLE"` / `"SHEET THICKNESS"` notes, (2) ordinate & chain dimension stacks without explicit overall bbox
   callouts, and (3) hatched `SECTION A-A` and `DETAIL` views. Cumulative session spend: **$11.83**.
+- **Style v5 drawings (`scripts/make_drawing.py`, `mm/vlm_cad.py:dims_readout`, `mm/spec_check.py:parse_readout`):**
+  implemented and verified headlessly with `solidcraft-cli` (8/8 families pass): (1) collinear `chain` dimension stacks
+  replacing explicit `overall` callouts on ~45 % of stepped axes, emitting `chain x 40.95+25.90+40.95` *before*
+  `size 107.80 x ...` in `# read:` for causal sum decoding (with automatic fallback to direct `linear` if SolidCraft
+  refuses a chain vertex); (2) hatched `drawing.view.section` (`VIEW A`) and zoomed `drawing.view.detail` (`DETAIL B`)
+  views placed in open right-half sheet space via `drawing.scene` `boundary_mm`; and (3) 2D unfolded flat-pattern
+  sheet-metal drawings (`sheet.recognize` + `sheet.flat_pattern` + `drawing.view.flat` + folded ortho + top-right shaded
+  iso + `"SHEET THICKNESS ... / BEND k: UP/DOWN ..."` notes).
 - **Training, baseline & launcher fixes:** `mm/vlm_cad.py` removed `0.72` pixel-cap truncation, added `vllm_mm_kwargs`,
   fixed BPE boundary label masking in `encode_batch`; `train_vlm_grpo.py` fixed dynamic `1/len(keep)` grad scaling,
   filtered non-EOS truncated positive rollouts, cleaned `/tmp/edit_*`, split `dc`/`rich` val valid rates, and promoted
   best-val checkpoint to `out/model`; `claude_baseline.py` restored 896 px grids (was 224 px!) and 4,500-item batch
-  chunking; `jobs/launch.sh` auto-excludes `data/` in a temp snapshot (`tests/test_pipeline_fixes.py`: 11/11 pass).
+  chunking; `jobs/launch.sh` auto-excludes `data/` in a temp snapshot (`tests/test_pipeline_fixes.py`: 12/12 pass).
 
 ### Visual check and an "own" IoU quirk (`scripts/gallery.py`, bucket `results/gallery/gallery_view4.png`)
 14 test parts (8 random novel, 4 where GRPO beats SFT most, 2 where it is worst): input, GT, SFT, Claude, full-res, GRPO,

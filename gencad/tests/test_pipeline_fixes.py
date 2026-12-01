@@ -254,3 +254,28 @@ def test_hlr_check_and_faint_stroke_norm():
     )
 
 
+def test_style_v5_chain_and_sheet_readout():
+    from mm.spec_check import parse_readout, spec_score
+    from mm.vlm_cad import dims_readout
+
+    dims = [
+        {"kind": "chain_overall", "axis": "x", "value": 107.8, "segments": [40.95, 25.9, 40.95]},
+        {"kind": "overall", "axis": "y", "value": 50.4},
+        {"kind": "overall", "axis": "z", "value": 113.6},
+        {"kind": "sheet_metal", "thickness": 3.3, "bends": [-90.0, 90.0], "bend_radius": 4.9},
+    ]
+    ro = dims_readout(dims, decimals=2)
+    assert ro.startswith("# read: chain x 40.95+25.90+40.95; size 107.80 x 50.40 x 113.60; sheet t 3.3, bends -90 90, r 4.9")
+    sp = parse_readout(ro)
+    assert sp["overall_xyz"] == (107.8, 50.4, 113.6)
+    assert ("x", 40.95) in sp["levels"] and ("x", 66.85) in sp["levels"]
+    assert 4.9 in sp["radii"]
+
+    # Also verify chain sum populates overall_axes even if explicit size is absent
+    sp_no_sz = parse_readout("# read: chain x 40.0+60.0; dia 2x 6.0")
+    assert sp_no_sz["overall_axes"]["x"] == 100.0
+    sh = cq.Workplane("XY").box(100, 50, 12).faces(">Z").workplane().pushPoints([(-25, 0), (25, 0)]).hole(6).val()
+    assert spec_score(sh, "# read: chain x 40.0+60.0; dia 2x 6.0")["size"] > 0.99
+
+
+

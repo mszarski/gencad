@@ -57,6 +57,7 @@ a base VLM with intact OCR can supply `# read: ...` directly to the CAD writer.
 
 ## Not done yet
 
-Adding flat-pattern sheet-metal views, ordinate/chain dimensioning, and section/detail views to `make_drawing.py`, then
-regenerating the training set in Style v4 (`visible_hidden` + `tangent_edges: show`) and finishing writer SFT + abs-IoU
-GRPO to lift shape IoU back from ~59 to ~75+.
+Generating the full `draw4` training dataset with Style v5 (`make_drawing.py`: chain dimension stacks without explicit
+overall bbox callouts + causal `chain`-before-`size` `# read:`, hatched `SECTION` and `DETAIL` views, and 2D unfolded
+flat-pattern sheet-metal bend sheets) and running `vlm_reader_v2` + `vlm_draw4` SFT/GRPO to lift shape IoU from ~59 to ~75+
+and close the Mecado CADGenBench domain gap.

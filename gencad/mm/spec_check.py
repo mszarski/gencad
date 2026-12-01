@@ -61,6 +61,23 @@ def parse_readout(line: str) -> dict:
         elif seg.startswith("from centre "):
             for ax, val in re.findall(r"\b([xyz])\s+([-+]?\d+(?:\.\d+)?)", seg[12:]):
                 spec["from_centre"].append((ax, float(val)))
+        elif seg.startswith("chain "):
+            for item in seg[6:].split(","):
+                m = re.match(r"\s*([xyz])\s+([0-9.+ -]+)", item)
+                if m:
+                    ax = m.group(1)
+                    vals = [float(v) for v in re.findall(r"\d+(?:\.\d+)?", m.group(2))]
+                    if vals:
+                        if spec["overall_xyz"] is None and ax not in spec["overall_axes"]:
+                            spec["overall_axes"][ax] = float(sum(vals))
+                        acc = 0.0
+                        for v in vals[:-1]:
+                            acc += v
+                            spec["levels"].append((ax, acc))
+        elif seg.startswith("sheet "):
+            m_r = re.search(r"\br\s+([-+]?\d+(?:\.\d+)?)", seg)
+            if m_r:
+                spec["radii"].append(float(m_r.group(1)))
     return spec
 
 
@@ -226,11 +243,13 @@ def spec_score(shape, readout: str) -> dict:
         q_size = float(0.75 * q_ord + 0.25 * q_srt) * (1.0 if obb_ok else 0.25)
     elif sp["overall_axes"]:
         vals = [_phi(spans[ax], v) for ax, v in sp["overall_axes"].items() if ax in spans]
-        # For round parts with only 1-2 overall axes + largest diameter, also check max diameter on remaining axes
-        if sp["dias"]:
-            max_d = max(d for _, d in sp["dias"])
+        # For round parts with 1-2 overall axes + a main outer cylinder (cnt == 1), check outer diameter on remaining axes
+        single_dias = [d for cnt, d in sp["dias"] if cnt == 1]
+        if single_dias:
+            max_d = max(single_dias)
+            ref_s = max(sp["overall_axes"].values())
             rem = [spans[ax] for ax in "xyz" if ax not in sp["overall_axes"]]
-            if rem:
+            if rem and max_d >= 0.35 * ref_s:
                 vals.append(max(_phi(r, max_d) for r in rem))
         q_size = float(np.mean(vals)) if vals else 0.5
         obb_ok = q_size > 0.2
