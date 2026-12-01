@@ -55,9 +55,20 @@ a base VLM with intact OCR can supply `# read: ...` directly to the CAD writer.
   diagonal error — pinpointing three missing drawing styles on external Mecado sheets: 2D flat-pattern sheet-metal bend
   tables, ordinate/chain dimension stacks without explicit overall bbox dims, and hatched `SECTION` / `DETAIL` views.
 
-## Not done yet
+- **Style-v5 synthetic drawings & pilot (`data/draw5_*.tar`, `results/vlm_reader_v2/model`, `results/vlm_draw4/model`):**
+  upgraded `make_drawing.py` to Style v5 — collinear `chain` dimension stacks omitting explicit overall callouts (with
+  causal `chain x 40.95+25.90+40.95` before `size` in `# read:`), hatched `SECTION` & zoomed `DETAIL` views, and 2D unfolded
+  flat-pattern sheet-metal bend sheets (`sheet.recognize` + `drawing.view.flat` + bend notes) — and generated 26.8k training
+  sheets + 559 held-out `draw5_val` sheets. Masking `# read: ...\n` out of the writer's cross-entropy loss (`--mask_readout`)
+  preserved DeepCAD 4-view IoU at **93.1 %**, while `vlm_reader_v2` lifted exact `size` reading from **30.8 → 51.5 %** on
+  `draw5_val` and **61.4 → 75.9 %** on `draw3_val`. End-to-end (`vlm_reader_v2 + vlm_draw4`), `draw5_val` jumped **32.2 →
+  45.1 % greedy (+12.9 ± 1.4)** and **40.6 → 50.6 % Best-of-8 `tri` (+10.0 ± 1.2)**, and external **CADGenBench-49**
+  closed-manifold validity jumped **20/49 (40.8 %) → 32/49 (65.3 %) greedy** and **43/49 (87.8 %) → 45/49 (91.8 %) Best-of-8**
+  (`within 10 %` diagonal accuracy **7.1 → 13.6 %**).
 
-Generating the full `draw4` training dataset with Style v5 (`make_drawing.py`: chain dimension stacks without explicit
-overall bbox callouts + causal `chain`-before-`size` `# read:`, hatched `SECTION` and `DETAIL` views, and 2D unfolded
-flat-pattern sheet-metal bend sheets) and running `vlm_reader_v2` + `vlm_draw4` SFT/GRPO to lift shape IoU from ~59 to ~75+
-and close the Mecado CADGenBench domain gap.
+## Next steps
+
+500 steps of `vlm_draw4` from `vlm_draw2` (which had zero prior `# read:` conditioning) left legacy `draw3_val` `recode`
+sketches below 2,000-step `vlm_draw3` (`57.6` vs `64.6` `tri`, though median size error improved `0.52 → 0.38 %`), and
+multi-bend sheet-metal channels sometimes build rotated 90° around Z. Next: a full 1,500–2,000 step `--mask_readout` writer
+SFT + online drawing GRPO balancing `draw3` `recode` and `draw5` shards, plus 24-way orientation search against OCCT HLR.

@@ -61,14 +61,18 @@ synthetic drawings are made with SolidCraft from our programs. See [drawings.md]
 | `vlm_reader_v1` + `vlm_draw3`, Best-of-8 consensus | style v3 (559 / 554 sheets) | 99.5 % | 62.3 / 62.7 | – | yes (+54.0 ± 1.3 vs `vlm_draw3`) |
 | `vlm_reader_v1` + `vlm_draw3`, Best-of-8 harmonic(consensus, spec) | style v3 (559 / 554 sheets) | 99.5 % | 63.4 / 63.8 | – | yes (+1.10 ± 0.42 vs consensus) |
 | **`vlm_reader_v1` + `vlm_draw3`, Best-of-8 + OCCT HLR (`tri`)** | style v3 (559 / 554 sheets) | **99.5 %** | **64.4 / 64.8** | – | **yes** (**+2.06 ± 0.48** vs consensus, **+0.96 ± 0.33** vs `harmonic`) |
+| `vlm_reader_v1` + `vlm_draw3`, one answer / Best-of-8 `tri` | **style v5** (559 sheets: chains, sections, flat sheet) | 82.8 / 99.3 % | 32.2 / 40.6 | – | partial (`size_exact` 30.8 %) |
+| **`vlm_reader_v2` + `vlm_draw4` (500-step pilot), one answer / Best-of-8 `tri`** | **style v5** (559 sheets) | **90.7 / 99.6 %** | **45.1 / 50.6** | – | **yes** (`size_exact` **51.5 %**; **+12.9 / +10.0** paired vs v3) |
 
 Reading: our render-trained line had lost the base VLM's text reading (70 % -> 2 % recall on printed dimensions). Fine-tuning
-a dedicated local 2B reader (`vlm_reader_v1`, 400 steps from base Qwen3-VL-2B) reached **90.5 % dimension F1** on cropped
-sheets; feeding its `# read:` line into `vlm_draw3` closes nearly 100 % of the size gap (56.6 true-size vs 58.5 shape-only
-on one answer), and combining 3D consensus, deterministic B-rep spec checking (`mm/spec_check.py`), and OCCT hidden-line
-view matching (`mm/hlr_check.py`) reaches **64.4 / 64.8** with Best-of-8. On the 49 external public CADGenBench generation
-sheets (private GT), Best-of-8 lifts official closed-manifold validity from **40.8 % (20/49) to 87.8 % (43/49)** (`0.60-0.65`
-log-size corr, `37 %` median diagonal error due to flat-pattern sheet metal, ordinate dims, and section views).
+a dedicated local 2B reader (`vlm_reader_v1` -> `vlm_reader_v2`) reached **92.5 % dimension F1 / 75.9 % exact `size`** on
+`draw3_val` and **91.3 % F1 / 51.5 % exact `size`** on Style-v5 `draw5_val` (collinear chain stacks, hatched sections, and
+flat-pattern sheet metal). Combining 3D consensus, deterministic B-rep spec checking (`mm/spec_check.py`), and OCCT
+hidden-line view matching (`mm/hlr_check.py`) reaches **64.4 / 64.8** on `draw3_val` (`vlm_draw3`) and **50.6** (+10.0
+paired) on `draw5_val` (`vlm_draw4` 500-step `--mask_readout` pilot; 500 steps under-trained `recode` 2D sketches on legacy
+`draw3_val` at 57.6 vs 2,000-step `vlm_draw3`). On the **49 external public CADGenBench generation sheets**, `vlm_reader_v2 +
+vlm_draw4` lifts official closed-manifold validity (`analyze_step`) from **20/49 (40.8 %) -> 32/49 (65.3 %) greedy** and
+**43/49 (87.8 %) -> 45/49 (91.8 %) Best-of-8** (`within 10 %` reference diagonal accuracy **7.1 % -> 13.6 %**).
 
 ## Things that did not help
 

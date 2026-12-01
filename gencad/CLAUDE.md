@@ -1080,19 +1080,41 @@ detail < 0.8. Use detail alongside own IoU from now on; RL reward planned as 0.6
   20 %). Three clear domain gaps identified before `vlm_draw4` retraining: (1) 2D flat-pattern sheet-metal bend drawings
   with `"BEND ANGLE"` / `"SHEET THICKNESS"` notes, (2) ordinate & chain dimension stacks without explicit overall bbox
   callouts, and (3) hatched `SECTION A-A` and `DETAIL` views. Cumulative session spend: **$11.83**.
-- **Style v5 drawings (`scripts/make_drawing.py`, `mm/vlm_cad.py:dims_readout`, `mm/spec_check.py:parse_readout`):**
-  implemented and verified headlessly with `solidcraft-cli` (8/8 families pass): (1) collinear `chain` dimension stacks
-  replacing explicit `overall` callouts on ~45 % of stepped axes, emitting `chain x 40.95+25.90+40.95` *before*
-  `size 107.80 x ...` in `# read:` for causal sum decoding (with automatic fallback to direct `linear` if SolidCraft
-  refuses a chain vertex); (2) hatched `drawing.view.section` (`VIEW A`) and zoomed `drawing.view.detail` (`DETAIL B`)
-  views placed in open right-half sheet space via `drawing.scene` `boundary_mm`; and (3) 2D unfolded flat-pattern
-  sheet-metal drawings (`sheet.recognize` + `sheet.flat_pattern` + `drawing.view.flat` + folded ortho + top-right shaded
-  iso + `"SHEET THICKNESS ... / BEND k: UP/DOWN ..."` notes).
+- **Style v5 drawings & pilot (`data/draw5_*.tar`, `results/vlm_reader_v2/model`, `results/vlm_draw4/model`,
+  `results/drawbon_v4_draw{3,5}val/`, `results/cgb49_v2/`, jobs `6b0ea5a5..bd`, `6b0eafa254072e8b71748379`,
+  `6b0eafa654072e8b71748387`, $23.63 total):**
+  1. Generated **26,849** Style-v5 training drawings (`draw5_recode` 5,864, `draw5_gen_a` 5,109, `draw5_gen_b` 4,726,
+     `draw5_gen_t` 4,648, `draw5_real` 3,721, `draw5_sheet` 2,781) + **559** held-out `draw5_val` drawings (283 with
+     collinear `chain` stacks, 4 unfolded sheet-metal flat patterns, hatched `VIEW A` sections and `DETAIL` callouts) on 7
+     parallel `cpu-xl` jobs (after making `torch` lazy in `mm/vlm_cad.py` for `LIGHT=1` CPU containers).
+  2. Added `--mask_readout` (`mm/vlm_cad.py:encode_batch`, `train_vlm_cq.py`) so writer SFT keeps `# read: ...\n` in
+     assistant context while masking its tokens to `-100` in `labels` (eliminating `vlm_draw3`'s 1.32 OCR loss spike: s50
+     loss started at **0.598** -> s500 **0.375**, keeping DeepCAD `view4` IoU at **93.12 %**), and fixed `fork`-after-CUDA
+     in `scripts/bon_drawings.py` (`mp.get_context("spawn")` + `--skip_pick` / `--score_cands` + `SCORE_ONLY=1`).
+  3. Trained `vlm_reader_v2` (250 steps from `vlm_reader_v1`, `lr=1e-5`, $4.92; s250 val `read_f1: 93.33 %`, `size_exact:
+     62.5 %`) and `vlm_draw4` (500 steps from `vlm_draw2`, `--drawing_p 0.85 --readout --mask_readout`, $10.50). Paired results
+     (galleries: `results/drawbon_v4_draw5val/style_v5_eval_gallery.png`, `results/cgb49_v2/cgb49_v2_gallery.png`):
+  | benchmark & metric | pre-v5 (`vlm_reader_v1` + `vlm_draw3`) | Style-v5 pilot (`vlm_reader_v2` + `vlm_draw4`) | paired delta |
+  |---|---|---|---|
+  | `draw5_val` reader `read_f1` / `size_exact` (`n=559`) | 85.32 % / 30.77 % | **91.28 % / 51.52 %** | **+5.96 / +20.75 pts** |
+  | `draw3_val` reader `read_f1` / `size_exact` (`n=559`) | 89.47 % / 61.36 % | **92.46 % / 75.85 %** | **+2.99 / +14.49 pts** |
+  | **`draw5_val` greedy `abs_iou` / valid (`n=535`)** | 32.22 % / 82.8 % | **45.12 % / 90.7 %** | **+12.90 +- 1.38 % (9.3 sigma)** |
+  | **`draw5_val` Best-of-8 `tri` `abs_iou` / valid (`n=535`)** | 40.64 % / 99.3 % | **50.63 % / 99.6 %** | **+9.99 +- 1.15 % (8.7 sigma)** |
+  | — `draw5_val` chain-stack subset (`n=273`, greedy / `tri`) | 25.44 % / 31.88 % | **40.99 % / 45.00 %** | **+15.55 / +13.12 pts** |
+  | **`cgb_gen49` greedy closed-manifold (`analyze_step`)** | 20 / 49 (40.8 %) | **32 / 49 (65.3 %)** | **+12 / 49 (+24.5 pts)** |
+  | **`cgb_gen49` Best-of-8 `tri` closed-manifold (`cq` builds)** | 43 / 49 (87.8 %) (`44/49`) | **45 / 49 (91.8 %) (`46-48/49`)** | **+2 / 49 (+4.1 pts)** |
+  | **`cgb_gen49` ref diagonal within 10 % / 20 % (`tri`)** | 7.1 % / 21.4 % | **13.6 % / 25.0 %** | **+6.5 / +3.6 pts** |
+  | `draw3_val` legacy greedy / `tri` (`n=548`, `CROP=1`) | **57.21 % / 64.64 %** | 49.59 % / 57.59 % | -7.62 +- 1.43 / -7.05 +- 1.11 % |
+  Reading: `vlm_reader_v2` is strictly better on both `draw3_val` (+14.5 pts `size_exact`) and `draw5_val` (+20.8 pts), and
+  `vlm_draw4` transforms chain-stack reading and wild sheet-metal synthesis (`#103`, `#108`, `#132`), while 500 steps from
+  `vlm_draw2` (0 prior `# read:` steps, 1.5 `recode` shards vs 2,000 steps & 4 `recode` shards in `vlm_draw3`) under-trained
+  `recode` 2D sketch coordinate substitution on `draw3_val` (`67.7 -> 55.5 %`, whereas `rich_gt` held at `61.4 -> 59.9 %` and
+  median size error improved `0.52 -> 0.38 %`).
 - **Training, baseline & launcher fixes:** `mm/vlm_cad.py` removed `0.72` pixel-cap truncation, added `vllm_mm_kwargs`,
-  fixed BPE boundary label masking in `encode_batch`; `train_vlm_grpo.py` fixed dynamic `1/len(keep)` grad scaling,
+  fixed BPE boundary label masking + `--mask_readout` in `encode_batch`; `train_vlm_grpo.py` fixed dynamic `1/len(keep)` grad scaling,
   filtered non-EOS truncated positive rollouts, cleaned `/tmp/edit_*`, split `dc`/`rich` val valid rates, and promoted
   best-val checkpoint to `out/model`; `claude_baseline.py` restored 896 px grids (was 224 px!) and 4,500-item batch
-  chunking; `jobs/launch.sh` auto-excludes `data/` in a temp snapshot (`tests/test_pipeline_fixes.py`: 12/12 pass).
+  chunking; `jobs/launch.sh` auto-excludes `data/` in a temp snapshot (`tests/test_pipeline_fixes.py`: 13/13 pass).
 
 ### Visual check and an "own" IoU quirk (`scripts/gallery.py`, bucket `results/gallery/gallery_view4.png`)
 14 test parts (8 random novel, 4 where GRPO beats SFT most, 2 where it is worst): input, GT, SFT, Claude, full-res, GRPO,

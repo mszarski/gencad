@@ -15,7 +15,7 @@ trained on ~1M procedural programs and then post-trained with online reinforceme
 | DeepCAD test parts | 4 renders | **91.4 IoU** (88.4 on unseen parts), one answer | GenCAD ~22; Claude Opus 5.5 zero-shot 83.4; cadrille + RL 92.2 |
 | Real designs (Fusion 360 Gallery, 600 parts) | 4 renders | **72.1 own IoU / 74.2 detail** with best-of-9 picking (66.5 one answer) | Claude Opus 5.5 zero-shot 66.5 |
 | Procedural parts with real features (fillets, holes, revolves…) | 4 renders | **~82-84 own IoU** | 55 before training on them |
-| Engineering drawings → part in millimetres | 1 drawing sheet (random 10-500 mm) | **64.4 / 64.8 true-size IoU** Best-of-8 (**56.6** one answer, 0.986 size corr, 3.3 % median size err) via local 2B reader + writer + B-rep/HLR check | 8.2-11.1 before dedicated reader; **43/49 (87.8 %)** manifold-valid on [CADGenBench](https://github.com/huggingface/cadgenbench) |
+| Engineering drawings → part in millimetres | 1 drawing sheet (random 10-500 mm) | **64.8 true-size IoU** Best-of-8 on Style v3 (**50.6**, **+10.0** paired on Style v5 chains/sections/sheet-metal) via local 2B reader + writer + B-rep/HLR check | 8.2-11.1 before dedicated reader; **45/49 (91.8 %)** Best-of-8 (**32/49 = 65.3 %** greedy) manifold-valid on [CADGenBench](https://github.com/huggingface/cadgenbench) |
 
 IoU = volume intersection over union with the true part, in %, invalid code = 0. "own" fits each solid to its own
 box (size ignored). Details, caveats and paired comparisons: [docs/results.md](docs/results.md).
@@ -24,7 +24,7 @@ box (size ignored). Details, caveats and paired comparisons: [docs/results.md](d
 
 1. **Data:** DeepCAD (~100k programs), CAD-Recode (~1M procedural CadQuery programs), 21 of our own procedural part
    families (~1.1M parts with fillets, chamfers, holes, revolves, shells, patterns), 14k real Fusion 360 Gallery
-   parts, and ~83k synthetic dimensioned drawings made with [SolidCraft](https://github.com/tangency-labs/solidcraft).
+   parts, and ~110k synthetic dimensioned drawings (including Style-v5 chain stacks, hatched sections, and sheet-metal flat patterns) made with [SolidCraft](https://github.com/tangency-labs/solidcraft).
 2. **Training:** supervised fine-tuning on (image → program), then online GRPO with vLLM in the loop and IoU as the
    reward; a "look at what you built and fix it" revision turn.
 3. **Inference:** one greedy answer, or best-of-N with a picker that compares each candidate's render with the input

@@ -63,8 +63,27 @@ audited all 49 public CADGenBench generation tasks (`results/cgb49_v1/`), and up
 - Audited all **49 public CADGenBench generation sheets** (`results/cgb49_v1/`, after fixing faint-vector stroke contrast
   and reader repetition loops in `mm/vlm_cad.py`): official closed-manifold validity (`analyze_step`) jumped **20/49
   (40.8 %) greedy -> 43/49 (87.8 %) Best-of-8** (`44/49 = 89.8 %` CadQuery builds), `diag_log_corr` **0.60-0.65**, median
-  diagonal error **37.4 %**. Cumulative spend: **$11.83** of $12-$15 budget. Next step (awaiting budget approval):
-  generate Style-v5 `draw4` sheets and train `vlm_reader_v2` + `vlm_draw4`.
+  diagonal error **37.4 %**.
+- **Style-v5 pilot (`data/draw5_*.tar`, `results/vlm_reader_v2/model`, `results/vlm_draw4/model`, 2026-12-01):** generated
+  **26,849** Style-v5 training sheets + **559** held-out `draw5_val` sheets on 7 `cpu-xl` shards ($3.30), added
+  `--mask_readout` to `train_vlm_cq.py` / `mm/vlm_cad.py` (masking `# read: ...\n` tokens out of writer SFT loss so DeepCAD
+  `view4` IoU stayed at **93.1 %**), and trained `vlm_reader_v2` (250 steps from `vlm_reader_v1`, $4.92) + `vlm_draw4`
+  (500 steps from `vlm_draw2`, $10.50) in parallel on H200:
+  - **`vlm_reader_v2` beats `vlm_reader_v1` everywhere:** `draw5_val` `read_f1` **85.3 -> 91.3 %**, `size_exact` **30.8 ->
+    51.5 % (+20.8 pts)**; `draw3_val` `read_f1` **89.5 -> 92.5 %**, `size_exact` **61.4 -> 75.9 % (+14.5 pts)**.
+  - **On Style-v5 `draw5_val` (`n=535` paired):** `vlm_reader_v2 + vlm_draw4` jumped **32.2 -> 45.1 % greedy (+12.90 +- 1.38,
+    9.3 sigma)** and **40.6 -> 50.6 % Best-of-8 `tri` (+9.99 +- 1.15, 8.7 sigma)** (`chain` subset `31.9 -> 45.0 %`).
+  - **On external CADGenBench-49 (`results/cgb49_v2/`):** official closed-manifold validity (`analyze_step`) jumped **20/49
+    (40.8 %) -> 32/49 (65.3 %) greedy (+24.5 pts)** and **43/49 (87.8 %) -> 45/49 (91.8 %) Best-of-8** (`48/49 = 98.0 %`
+    CadQuery builds in `bon.json`); `within 10 %` reference diagonal accuracy nearly doubled (**7.1 -> 13.6 %**), and wild
+    sheet-metal tasks (`#103`, `#108`, `#113`) now build bent thin-walled enclosures/channels instead of solid blocks.
+  - **Caveat on legacy `draw3_val` (`n=548` paired):** `vlm_draw4` (only 500 steps from `vlm_draw2`, which had 0 prior
+    `# read:` conditioning, vs `vlm_draw3`'s 2,000 steps and 4 `recode` shards) scored **57.6 % vs 64.6 % `tri`** (`recode`
+    `67.7 -> 55.5 %`, `rich_gt` `61.4 -> 59.9 %`, while median size error improved `0.52 -> 0.38 %`). Pilot spend: **$23.63**
+    (vs $18-$22 estimate; $1.63 overrun from early CPU `torch`-import catch $0.58 + `fork`-after-CUDA re-score $1.08, both
+    fixed permanently); cumulative session spend: **$35.46**. Next step: pair `vlm_reader_v2` with a longer (~1,500-2,000
+    step) `--mask_readout` SFT + drawing GRPO run balancing `draw3` `recode` and `draw5` sheets, plus 90-deg Z-orientation
+    search on sheet-metal candidates.
 
 ---
 
