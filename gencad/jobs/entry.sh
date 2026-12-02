@@ -307,6 +307,19 @@ case "$STAGE" in
     export HF_XET_HIGH_PERFORMANCE=1
     python scripts/mistral_real.py --model "${INIT:?set INIT=<hf model id>}" --out "results/$RUN/preds.pkl" "$@" ;;
 
+  caveling)   # zero-Qwen caveling-2-mini benchmark + optional Unsloth multimodal LoRA FT probe (scripts/caveling_eval.py)
+    need_cq
+    if [[ "${SKIP_VLLM:-0}" != "1" ]]; then
+      VLLM_NIGHTLY=1 need_vllm
+      mkdir -p data/rich && tar -xf /work/data/rich/test_real.tar -C data/rich
+      tar -xf /work/data/draw5_val.tar -C data
+      tar -xf /work/data/cgb_gen49.tar -C data
+    fi
+    python -c "from transformers import AutoProcessor; AutoProcessor.from_pretrained('${INIT:-caveman-so/caveling-2-mini}')" 2>/dev/null \
+      || pip install -q -U "transformers>=5.24.0" accelerate
+    export HF_XET_HIGH_PERFORMANCE=1
+    python scripts/caveling_eval.py --model "${INIT:-caveman-so/caveling-2-mini}" --out_dir "results/$RUN" "$@" ;;
+
   blendeval)  # blend INIT with its base model at ALPHAS (scripts/blend_weights.py), then reading probe + drawing eval
     need_cq     # DRAW / DRAWDIR: held-out drawings; BLEND_PARTS: optional tensor-name filter (e.g. "visual")
     need_vllm

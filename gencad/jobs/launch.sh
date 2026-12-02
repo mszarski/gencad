@@ -8,7 +8,7 @@
 #
 # Local data/ is automatically excluded from the upload snapshot (datasets live in hf://buckets/<you>/gencad-work).
 set -euo pipefail
-STAGE=${1:?usage: jobs/launch.sh <fetch|text|test|csr|ccip|export|embed|dp|mm|eval|ar|e2e|textcad|tokencad|vlmcad|vlmcq|vlmrl|vlmpred|vllmpred|revise|rftsample|vlmdpo|vlmgrpo|richgen|revdata|richrev|orient|realgen|mistral|richiou|featedit|selfsample|variants|draweval|drawgen|cgbscore|dimprobe|drawbon|blendeval|upstream|baselines|geom|checkviews|render|fetchrecode|renderrecode|convertdc|cqiou|visual|shell> [args...]}; shift
+STAGE=${1:?usage: jobs/launch.sh <fetch|text|test|csr|ccip|export|embed|dp|mm|eval|ar|e2e|textcad|tokencad|vlmcad|vlmcq|vlmrl|vlmpred|vllmpred|revise|rftsample|vlmdpo|vlmgrpo|richgen|revdata|richrev|orient|realgen|mistral|caveling|richiou|featedit|selfsample|variants|draweval|drawgen|cgbscore|dimprobe|drawbon|blendeval|upstream|baselines|geom|checkviews|render|fetchrecode|renderrecode|convertdc|cqiou|visual|shell> [args...]}; shift
 : "${HF_TOKEN:?export HF_TOKEN first}"
 NS=${NS:-$(hf auth whoami --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("name") or d["user"])')}
 BUCKET=${BUCKET:-$NS/gencad-work}
@@ -35,6 +35,7 @@ case "$STAGE" in
   vllmpred)     DF=a100-large;  DT=1h ;;
   selfsample)   DF=a100-large;  DT=4h ;;
   mistral)      DF=h200x8;      DT=3h ;;
+  caveling)     DF=rtx-pro-6000; DT=3h ;;
   richiou)      DF=cpu-xl;      DT=4h ;;
   draweval)     DF=a100-large;  DT=2h ;;
   drawgen)      DF=cpu-xl;      DT=8h ;;
@@ -70,7 +71,7 @@ tar -chf - --exclude=./upstream --exclude=.git --exclude=__pycache__ --exclude=.
 touch "$SNAP/data/.keep"
 
 ENVS=()
-for k in SCORE_ONLY READER CROP DRAW_ONLY VAL_DRAW NO_RECODE FEAT DRAW DRAWDIR SCALE SEED ALPHAS BLEND_PARTS LIGHT CGB_SHARD CGB_RAW INIT CHUNKS SPLIT RICH RICH_TEST REV REV_RICH RICH_SHARDS REAL SHARD N_SHARDS VLLM_NIGHTLY TEACHER RAND SELF PRIOR INIT_PRIOR PREDS RUN EPOCHS BS LR STEPS SAVE_EVERY CSR_CKPT CCIP_CKPT DP_CKPT IMG_TYPE OCC HUB_REPO; do
+for k in SKIP_VLLM SCORE_ONLY READER CROP DRAW_ONLY VAL_DRAW NO_RECODE FEAT DRAW DRAWDIR SCALE SEED ALPHAS BLEND_PARTS LIGHT CGB_SHARD CGB_RAW INIT CHUNKS SPLIT RICH RICH_TEST REV REV_RICH RICH_SHARDS REAL SHARD N_SHARDS VLLM_NIGHTLY TEACHER RAND SELF PRIOR INIT_PRIOR PREDS RUN EPOCHS BS LR STEPS SAVE_EVERY CSR_CKPT CCIP_CKPT DP_CKPT IMG_TYPE OCC HUB_REPO; do
   [[ -n "${!k:-}" ]] && ENVS+=(--env "$k=${!k}")
 done
 

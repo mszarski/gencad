@@ -1110,6 +1110,29 @@ detail < 0.8. Use detail alongside own IoU from now on; RL reward planned as 0.6
   `vlm_draw2` (0 prior `# read:` steps, 1.5 `recode` shards vs 2,000 steps & 4 `recode` shards in `vlm_draw3`) under-trained
   `recode` 2D sketch coordinate substitution on `draw3_val` (`67.7 -> 55.5 %`, whereas `rich_gt` held at `61.4 -> 59.9 %` and
   median size error improved `0.52 -> 0.38 %`).
+- **Zero-Qwen `caveman-so/caveling-2-mini` (`Inkling-2-Mini` looped MoE) evaluation & FT probe (`scripts/caveling_eval.py`,
+  `results/caveling_test/`, job `6b0fff452568543f63dcaa0c` on 1x `rtx-pro-6000` Blackwell SM120, $5.84 incl. FT probes;
+  galleries `results/caveling_test/caveling_{real,draw,cgb49}_gallery.png`):**
+  - Evaluated `caveling-2-mini` (`18.2 GiB` native `NVFP4`/`MXFP8` + `168` `BF16` attention projections, `~1,050-1,240 tok/s`
+    batched in `vllm 0.35.0rc1`) writing CadQuery end-to-end with **zero Qwen** and **zero CAD fine-tuning**:
+    1. **Real Fusion 360 3D renders (`n=100` stratified, 25/family):** greedy `24.10 %` own IoU (`IR=46 %`) -> `Bo4+orient`
+       `46.25 %` (`IR=12 %`) -> `full` (`+1` guarded repair) **`46.84 %`** (`plain` **`66.23 %`**, `chamfer` `43.91 %`,
+       `revolve` `40.58 %`, `fillet` `36.63 %`), trailing `vlm_grpo_self` greedy (`64.91 %`, `-18.08 +- 3.37`) / `Bo9`
+       (`72.72 %`, `-25.89 +- 2.98`) and `Claude Opus 5.5` (`64.74 %`).
+    2. **Style-v5 `draw5_val` (`n=100` stratified / `n=97` paired):** greedy `7.97 %` (`18 %` valid) -> `Bo4` `18.06 %`
+       (`68 %` valid) -> `full` **`19.46 %`** (`73 %` valid; `18.84 %` vs `Qwen v4 Bo8` `47.10 %`, `-28.26 +- 3.31`), **but**
+       on valid builds **`gt_iou` (`26.66 %`) == `own_iou` (`26.79 %`)** (zero millimetre scale loss; e.g. `92.9 %` abs IoU
+       zero-shot on folded sheet-metal `gt_bent_sheet_test_0_1098`).
+    3. **Wild external `CADGenBench-49` (`n=49`):** `caveling:full` built `32/49 (65.3 %)` CadQuery / `29/49 (59.2 %)`
+       closed-manifold STEPs (`analyze_step`) and **crushed Qwen on true millimetre scale**: median diagonal error **`9.0 %`
+       vs `41.7 %`** (4.6x lower), **`within 10 %` of reference STEP `17/49 (34.7 %)` (`53.1 %` of valid) vs Qwen `6/49
+       (12.2 %)` (`13.6 %` of valid)**, `within 20 %` **`22/49 (44.9 %)` (`68.8 %` of valid) vs `11/49 (22.4 %)`**.
+  - **Root cause & FT gotchas:** `85 %` of Caveling's zero-shot drawing failures were (a) thinking past `max_tokens=8192`
+    (`64/152`, mean `6,540 tok/out` at `effort=0.75`) and (b) hallucinated CadQuery signatures (`66/152`: `box(w,d)` missing
+    `height`, `translate(x,y,z)`, `Sketch.moveTo`, `roundedRectangle`). For SFT/RL: PyPI `unsloth` pins `transformers==5.17.0`
+    (no `inkling2_loop`), while `unsloth` git main requires `torch>=2.14` (`vllm` nightly image) + `--no-deps
+    transformers>=5.24.0`; alternatively the `168` `BF16` attention projections in the `19.5 GB` checkpoint can be updated
+    directly without re-quantizing the `NVFP4` experts.
 - **Training, baseline & launcher fixes:** `mm/vlm_cad.py` removed `0.72` pixel-cap truncation, added `vllm_mm_kwargs`,
   fixed BPE boundary label masking + `--mask_readout` in `encode_batch`; `train_vlm_grpo.py` fixed dynamic `1/len(keep)` grad scaling,
   filtered non-EOS truncated positive rollouts, cleaned `/tmp/edit_*`, split `dc`/`rich` val valid rates, and promoted

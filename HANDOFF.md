@@ -81,9 +81,22 @@ audited all 49 public CADGenBench generation tasks (`results/cgb49_v1/`), and up
     `# read:` conditioning, vs `vlm_draw3`'s 2,000 steps and 4 `recode` shards) scored **57.6 % vs 64.6 % `tri`** (`recode`
     `67.7 -> 55.5 %`, `rich_gt` `61.4 -> 59.9 %`, while median size error improved `0.52 -> 0.38 %`). Pilot spend: **$23.63**
     (vs $18-$22 estimate; $1.63 overrun from early CPU `torch`-import catch $0.58 + `fork`-after-CUDA re-score $1.08, both
-    fixed permanently); cumulative session spend: **$35.46**. Next step: pair `vlm_reader_v2` with a longer (~1,500-2,000
-    step) `--mask_readout` SFT + drawing GRPO run balancing `draw3` `recode` and `draw5` sheets, plus 90-deg Z-orientation
-    search on sheet-metal candidates.
+    fixed permanently); cumulative session spend then: **$35.46**.
+- **Zero-Qwen `caveman-so/caveling-2-mini` test (`gencad/scripts/caveling_eval.py`, `results/caveling_test/`, 2026-12-02,
+  $5.84 on `rtx-pro-6000`; cumulative session spend **$41.30**):** tested `caveling-2-mini` (`18.2 GiB` native `NVFP4`/`MXFP8`,
+  `~1,050-1,240 tok/s`) writing CadQuery end-to-end with **zero Qwen** and **zero CAD fine-tuning**:
+  - **Wild external `CADGenBench-49` (`n=49`):** `caveling:full` built `32/49 (65.3 %)` CadQuery / `29/49 (59.2 %)`
+    closed-manifold STEPs (`analyze_step`) and **decisively beat `vlm_reader_v2 + vlm_draw4` on true millimetre scale**:
+    median diagonal error **`9.0 %` vs `41.7 %`** (4.6x lower), **`within 10 %` of ref STEP `17/49 (34.7 %)` (`53.1 %` of
+    valid) vs Qwen `6/49 (12.2 %)` (`13.6 %` of valid)**, `within 20 %` **`22/49 (44.9 %)` (`68.8 %` of valid) vs `11/49
+    (22.4 %)`**.
+  - **Style-v5 `draw5_val` (`n=97` paired) & Real Fusion 360 (`n=100` paired):** zero-shot Caveling trailed trained Qwen
+    (`18.8 %` vs `47.1 %` `Bo8` on `draw5_val`; `46.8 %` vs `72.7 %` `Bo9` on Real Fusion 360, though `66.2 %` on `plain`),
+    **but** on valid `draw5_val` builds `gt_iou` (`26.66 %`) == `own_iou` (`26.79 %`) (zero scale loss; `92.9 %` zero-shot on
+    folded sheet-metal `gt_bent_sheet_test_0_1098`), and `85 %` of drawing failures were `8,192`-token overthinking truncation
+    (`64/152`) + hallucinated CadQuery API signatures (`66/152`: `box(w,d)`, `translate(x,y,z)`, `Sketch.moveTo`) — both
+    directly fixable via SFT + iterative batch-vLLM GRPO/RFT (`torch>=2.14` + `transformers>=5.24.0` or updating the `168`
+    unquantized `BF16` attention projections directly).
 
 ---
 
