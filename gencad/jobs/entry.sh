@@ -315,10 +315,44 @@ case "$STAGE" in
       tar -xf /work/data/draw5_val.tar -C data
       tar -xf /work/data/cgb_gen49.tar -C data
     fi
-    python -c "from transformers import AutoProcessor; AutoProcessor.from_pretrained('${INIT:-caveman-so/caveling-2-mini}')" 2>/dev/null \
+    MODEL_ARG="${INIT:-caveman-so/caveling-2-mini}"
+    if [[ -d "$MODEL_ARG" ]]; then
+      echo "[caveling] staging $MODEL_ARG to local /tmp/caveling_local_model for fast multi-pass vLLM mmap"
+      rm -rf /tmp/caveling_local_model && cp -rL "$MODEL_ARG" /tmp/caveling_local_model
+      MODEL_ARG=/tmp/caveling_local_model
+    fi
+    python -c "from transformers import AutoProcessor; AutoProcessor.from_pretrained('$MODEL_ARG')" 2>/dev/null \
       || pip install -q -U "transformers>=5.24.0" accelerate
     export HF_XET_HIGH_PERFORMANCE=1
-    python scripts/caveling_eval.py --model "${INIT:-caveman-so/caveling-2-mini}" --out_dir "results/$RUN" "$@" ;;
+    python scripts/caveling_eval.py --model "$MODEL_ARG" --out_dir "results/$RUN" "$@" ;;
+
+  cavelingsft) # multimodal SFT of caveling-2-mini updating 168 BF16 attn projections -> native 19.5 GB NVFP4/MXFP8 model
+    pip install -q -U "brotli>=1.2" "transformers>=5.24.0" accelerate safetensors "huggingface_hub>=0.34"
+    mkdir -p data/rich
+    t0=$(date +%s)
+    tar -xf /work/data/claude_teacher.tar -C data &
+    tar -xf /work/data/self_real.tar -C data &
+    for t in /work/data/rich/real_train_*.tar; do tar -xf "$t" -C data/rich & done
+    for sh in ${RICH_SHARDS:-0 20}; do [[ -f "/work/data/rich/train_$sh.tar" ]] && tar -xf "/work/data/rich/train_$sh.tar" -C data/rich & done
+    if [[ "${NO_RECODE:-0}" != "1" && -f /work/data/recode_renders_0.tar ]]; then
+      cp /work/data/cad_recode.parquet data/ &
+      tar -xf /work/data/recode_renders_0.tar -C data &
+    fi
+    for d in ${DRAW:-draw5_gen_a draw5_sheet draw5_real draw5_recode draw3_recode_c}; do
+      [[ -f "/work/data/$d.tar" ]] && tar -xf "/work/data/$d.tar" -C data &
+    done
+    wait
+    echo "[data] unpacked all cavelingsft shards in $(($(date +%s) - t0))s"
+    export HF_XET_HIGH_PERFORMANCE=1
+    export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    NGPU=$(nvidia-smi -L 2>/dev/null | wc -l || echo 1)
+    if [[ "$NGPU" -gt 1 ]]; then
+      torchrun --standalone --nproc_per_node="$NGPU" train_caveling_sft.py --name "$RUN" \
+          ${INIT:+--model "$INIT"} ${STEPS:+--steps "$STEPS"} ${LR:+--lr "$LR"} "$@"
+    else
+      python train_caveling_sft.py --name "$RUN" \
+          ${INIT:+--model "$INIT"} ${STEPS:+--steps "$STEPS"} ${LR:+--lr "$LR"} "$@"
+    fi ;;
 
   blendeval)  # blend INIT with its base model at ALPHAS (scripts/blend_weights.py), then reading probe + drawing eval
     need_cq     # DRAW / DRAWDIR: held-out drawings; BLEND_PARTS: optional tensor-name filter (e.g. "visual")

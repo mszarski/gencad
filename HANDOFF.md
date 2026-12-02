@@ -97,6 +97,27 @@ audited all 49 public CADGenBench generation tasks (`results/cgb49_v1/`), and up
     (`64/152`) + hallucinated CadQuery API signatures (`66/152`: `box(w,d)`, `translate(x,y,z)`, `Sketch.moveTo`) — both
     directly fixable via SFT + iterative batch-vLLM GRPO/RFT (`torch>=2.14` + `transformers>=5.24.0` or updating the `168`
     unquantized `BF16` attention projections directly).
+- **`caveling-2-mini` SFT Pilot (`gencad/train_caveling_sft.py`, `results/caveling_sft_v1/model`, `results/caveling_sft_v1_eval/`,
+  2026-12-02, $17.49 train + $2.71 eval = $20.20 within $18-$25 budget; cumulative session spend **$61.50**):** trained all
+  `168` `BF16` LLM `self_attn` projections (`645.4M` params in `FP32` master precision, frozen `NVFP4`/`MXFP8` experts & vision
+  encoder) for `472` steps (`eff_bs=16`, `7,552` multimodal examples across `42 %` Style-v5/v3 drawings, `26 %` real Fusion 360,
+  `20 %` rich procedural, `12 %` CAD-Recode; held-out `val_loss` `1.5045 -> 0.2189`, `val_code_loss` `0.9056 -> 0.2708`) and
+  patched losslessly back into the native `19.53 GB` `NVFP4`/`MXFP8` checkpoint (`vLLM` loads directly in `18.2 GiB`):
+  - **Real Fusion 360 3D renders (`n=100` paired):** greedy jumped **`24.10 -> 37.28 %` (`+13.17 +- 3.45`**, `IR` cut `46 -> 21 %`,
+    tokens `4,977 -> 622`), `greedy+orient` **`24.61 -> 41.83 %` (`+17.22 +- 3.49`)**, `Bo4+orient` **`46.25 -> 51.59 %`
+    (`+5.35 +- 3.12`, `IR` `12 -> 7 %`)**, `full` **`46.84 -> 51.81 %` (`+4.97 +- 3.14`, `IR` `6.0 %`)** (`chamfer` `43.9 -> 58.2 %`,
+    `revolve` `40.6 -> 48.7 %`, `fillet` `36.6 -> 39.9 %`); still trails 30k-step+GRPO `Qwen3-VL-2B` (`64.9 %` greedy / `72.7 %`
+    `Bo9`, `-20.91 +- 2.55`).
+  - **Style-v5 `draw5_val` (`n=100` paired / `n=97` vs Qwen):** greedy valid jumped **`18.0 -> 59.0 %`** (`abs_iou` **`7.97 ->
+    16.10 %`, `+8.13 +- 2.49`**, tokens `6,467 -> 978`), `Bo4` valid **`68.0 -> 93.0 %`** (`18.06 -> 25.44 %`, `+7.38 +- 3.10`),
+    `full` **`19.46 -> 25.69 %` (`+6.23 +- 3.21`, `93 %` valid; `gen` `19.2 -> 30.2 %`, `recode` `22.3 -> 28.6 %`)**; still trails
+    2-model `Qwen reader_v2 + vlm_draw4` (`47.10 %` `Bo8`, `-20.97 +- 2.91`).
+  - **Wild external `CADGenBench-49` (`n=49`):** greedy closed-manifold STEPs **doubled (`3/49 -> 8/49`, `diag_log_corr`
+    `0.756 -> 0.852`)**, **but** `Bo4`/`full` regressed (`29/49 -> 22/49` manifold, `within 10 %` `34.7 -> 14.3 %`, though still
+    ahead of Qwen's `12.2 %`) due to (a) `16` wild sheets hitting `max_tokens=8192` at `effort=0.75` and (b) dense `CAD-Recode`
+    `.sketch().arc()` style overfitting out-of-distribution sheets. Verdict: `472` SFT steps prove lossless `19.5 GB` `NVFP4`
+    training works and doubles greedy accuracy/validity, but replacing Qwen completely requires longer non-`recode`-skewed SFT +
+    iterative batch-vLLM RFT/GRPO (`~$60-$100`), OR using Caveling as a scale/dimension oracle alongside Qwen.
 
 ---
 

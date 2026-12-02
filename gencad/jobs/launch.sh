@@ -8,14 +8,17 @@
 #
 # Local data/ is automatically excluded from the upload snapshot (datasets live in hf://buckets/<you>/gencad-work).
 set -euo pipefail
-STAGE=${1:?usage: jobs/launch.sh <fetch|text|test|csr|ccip|export|embed|dp|mm|eval|ar|e2e|textcad|tokencad|vlmcad|vlmcq|vlmrl|vlmpred|vllmpred|revise|rftsample|vlmdpo|vlmgrpo|richgen|revdata|richrev|orient|realgen|mistral|caveling|richiou|featedit|selfsample|variants|draweval|drawgen|cgbscore|dimprobe|drawbon|blendeval|upstream|baselines|geom|checkviews|render|fetchrecode|renderrecode|convertdc|cqiou|visual|shell> [args...]}; shift
+STAGE=${1:?usage: jobs/launch.sh <fetch|text|test|csr|ccip|export|embed|dp|mm|eval|ar|e2e|textcad|tokencad|vlmcad|vlmcq|vlmrl|vlmpred|vllmpred|revise|rftsample|vlmdpo|vlmgrpo|richgen|revdata|richrev|orient|realgen|mistral|caveling|cavelingsft|richiou|featedit|selfsample|variants|draweval|drawgen|cgbscore|dimprobe|drawbon|blendeval|upstream|baselines|geom|checkviews|render|fetchrecode|renderrecode|convertdc|cqiou|visual|shell> [args...]}; shift
 : "${HF_TOKEN:?export HF_TOKEN first}"
 NS=${NS:-$(hf auth whoami --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("name") or d["user"])')}
 BUCKET=${BUCKET:-$NS/gencad-work}
 
-# drawgen needs glibc >= 2.39 for the prebuilt solidcraft-cli binary
+# drawgen needs glibc >= 2.39 for the prebuilt solidcraft-cli binary; cavelingsft skips legacy latent-prior packages
 if [[ "$STAGE" == "drawgen" ]]; then
   IMAGE=${IMAGE:-python:3.12-trixie}
+  LIGHT=${LIGHT:-1}
+elif [[ "$STAGE" == "cavelingsft" ]]; then
+  IMAGE=${IMAGE:-pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime}
   LIGHT=${LIGHT:-1}
 else
   IMAGE=${IMAGE:-pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime}
@@ -36,6 +39,7 @@ case "$STAGE" in
   selfsample)   DF=a100-large;  DT=4h ;;
   mistral)      DF=h200x8;      DT=3h ;;
   caveling)     DF=rtx-pro-6000; DT=3h ;;
+  cavelingsft)  DF=rtx-pro-6000x4; DT=2h ;;
   richiou)      DF=cpu-xl;      DT=4h ;;
   draweval)     DF=a100-large;  DT=2h ;;
   drawgen)      DF=cpu-xl;      DT=8h ;;

@@ -1133,6 +1133,35 @@ detail < 0.8. Use detail alongside own IoU from now on; RL reward planned as 0.6
     (no `inkling2_loop`), while `unsloth` git main requires `torch>=2.14` (`vllm` nightly image) + `--no-deps
     transformers>=5.24.0`; alternatively the `168` `BF16` attention projections in the `19.5 GB` checkpoint can be updated
     directly without re-quantizing the `NVFP4` experts.
+- **`caveling-2-mini` SFT pilot (`train_caveling_sft.py`, stage `cavelingsft`, jobs `6b10850e219d723235d4e657` $17.49 on
+  `rtx-pro-6000x4` + `6b109d212568543f63de0046` $2.71 on `rtx-pro-6000` = $20.20; `results/caveling_sft_v1/model`,
+  `results/caveling_sft_v1_eval/`):**
+  - **Pure-PyTorch lossless `19.53 GB` `NVFP4`/`MXFP8` recipe:** `delattr(cfg, "quantization_config")` triggers native
+    `Inkling2LoopDequantizeExperts` in `transformers>=5.24.0` while keeping `Inkling2LoopTopKRouter` in `fp32` and freezing
+    vision + MoE experts (`0` OCR drift). Promoting the `168` LLM `self_attn` linear weights (`645,414,912` params) to `fp32`
+    master weights under `bf16` autocast + target-masked `lm_head` (`5.5 GB` VRAM saved, `75.2 GiB` peak on `97.9 GiB`) +
+    coalesced flat `dist.all_reduce` (avoiding DDP reentrant-loop crashes on layers `6..17` `num_passes=3`) trained `472` steps
+    (`eff_bs=16`, `7,552` examples: `42 %` Style-v5/v3 drawings, `26 %` real `claude_teacher`+`self_real`, `20 %` rich, `12 %`
+    recode). Held-out `val_loss` (`n=48`) dropped **`1.5045 -> 0.2487 (s250) -> 0.2189`** (`val_code_loss` **`0.9056 -> 0.2708`**).
+    `patch_caveling_safetensors` updated only the `168` `model.llm.layers.{L}.attn.*` tensors (`mean_rel_delta=2.08 %`) into
+    `19,526,019,168`-byte `model-00001-of-00001.safetensors`, loading directly into `vLLM` (`18.2 GiB`).
+  - **Paired results (`Real-100`, `draw5_val-100`, `CADGenBench-49`):**
+    | benchmark / metric | `caveling` zero-shot | **`caveling_sft_v1` (472 steps)** | paired vs zero-shot | best `Qwen3-VL-2B` |
+    |---|---:|---:|---:|---:|
+    | Real-100 greedy own IoU (`IR %`) | `24.10` (`46 %`) | **`37.28`** (`21 %`) | **`+13.17 +- 3.45`** | `64.91` (`~2 %`) |
+    | Real-100 greedy+orient | `24.61` | **`41.83`** | **`+17.22 +- 3.49`** | — |
+    | Real-100 `Bo4+orient` / `full` (`IR %`) | `46.25` / `46.84` (`12 %`) | **`51.59` / `51.81`** (`6 %`) | **`+4.97 +- 3.14`** | `72.72` (`Bo9`) |
+    | `draw5_val-100` greedy abs IoU (`valid %`) | `7.97` (`18 %`) | **`16.10`** (`59 %`) | **`+8.13 +- 2.49`** | `39.80` (`n=97`) |
+    | `draw5_val-100` `Bo4` / `full` (`valid %`) | `18.06` / `19.46` (`73 %`) | **`25.44` / `25.69`** (`93 %`) | **`+6.23 +- 3.21`** | `47.10` (`Bo8`, `n=97`) |
+    | `CADGenBench-49` greedy manifold (`corr`) | `3/49` (`0.756`) | **`8/49`** (`0.852`) | `+5` tasks (`2.7x`) | `32/49` (`0.537`) |
+    | `CADGenBench-49` `full` manifold (`<=10 %` diag) | `29/49` (**`17/49 = 34.7 %`**) | `22/49` (`7/49 = 14.3 %`) | `-7` tasks | `45/49` (`6/49 = 12.2 %`) |
+  - **Diagnosis:** On in-distribution 3D renders and Style-v5 drawings, concise-thinking SFT cut greedy tokens `8x` (`4,977 -> 622`
+    on Real; `6,467 -> 978` on `draw5_val`), lifted `draw5_val` build validity `18 -> 59 %` greedy / `73 -> 93 %` `Bo4`, and gave
+    big feature gains on Real (`chamfer` `43.9 -> 58.2 %`, `revolve` `40.6 -> 48.7 %`). On out-of-distribution `CADGenBench-49`,
+    greedy doubled (`3 -> 8`), but `16` sheets still hit `max_tokens=8192` when queried at `effort=0.75`, and `44 %` `recode`
+    drawing weight pushed freeform `.sketch().arc()` coordinate lists over clean parametric solids (`#119`, `#140`). Next if
+    continuing Caveling: cap inference `effort<=0.5` on wild sheets, drop `recode` drawing share in favour of parametric
+    `claude_teacher`/procedural targets, and run iterative batch-vLLM RFT/GRPO (`IoU` + `spec`/`hlr` reward).
 - **Training, baseline & launcher fixes:** `mm/vlm_cad.py` removed `0.72` pixel-cap truncation, added `vllm_mm_kwargs`,
   fixed BPE boundary label masking + `--mask_readout` in `encode_batch`; `train_vlm_grpo.py` fixed dynamic `1/len(keep)` grad scaling,
   filtered non-EOS truncated positive rollouts, cleaned `/tmp/edit_*`, split `dc`/`rich` val valid rates, and promoted
