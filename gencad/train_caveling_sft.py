@@ -64,6 +64,8 @@ AUX_PATTERNS = [
 ]
 
 EFFORT_LEVELS = (0.2, 0.5, 0.6, 0.65, 0.7, 0.75)
+# Option 4+: train at concise efforts so inference at ~0.45 never runs into the 8k-token overthinking cliff.
+OPT4P_EFFORT_LEVELS = (0.25, 0.35, 0.45, 0.55)
 
 
 def _summarize_cq_ops(code: str) -> str:
@@ -247,6 +249,9 @@ def collect_datasets(a, is_rank0: bool = True):
             continue
         dp = pd.read_parquet(pq)
         dp = dp[dp.code.str.len() <= a.max_code_chars]
+        if a.clean_draw:
+            # parametric Workplane programs only: no CAD-Recode `.sketch()` coordinate soup, no giant scripts
+            dp = dp[(~dp.code.str.contains(".sketch(", regex=False)) & (dp.code.str.len() <= a.max_draw_chars)]
         bn = os.path.basename(os.path.normpath(d)).lower()
         grp = "sheet" if "sheet" in bn else ("real" if "real" in bn else ("gen" if "gen" in bn else "recode"))
         decs = dp.decimals if "decimals" in dp else [1] * len(dp)
@@ -310,8 +315,10 @@ def collect_datasets(a, is_rank0: bool = True):
         render_buckets.append((a.recode_p, recode_items))
 
     draw_weights = {"sheet": 0.14, "gen": 0.26, "real": 0.28, "recode": 0.32}
+    if a.draw_weights:
+        draw_weights.update({k: float(v) for k, v in (kv.split("=") for kv in a.draw_weights.split(","))})
     draw_buckets: list[tuple[float, list[dict]]] = [
-        (draw_weights[k], pool) for k, pool in draw_by_grp.items() if pool
+        (draw_weights[k], pool) for k, pool in draw_by_grp.items() if pool and draw_weights[k] > 0
     ]
 
     if not render_buckets and not draw_buckets:
@@ -373,8 +380,9 @@ class SyncedModalityStream(IterableDataset):
 
     def __init__(self, proc, render_buckets, draw_buckets, total_microsteps: int,
                  drawing_p: float, drawing_side: int, crop_p: float, max_seq_tokens: int,
-                 rank: int, seed: int = 0):
+                 rank: int, seed: int = 0, efforts: tuple = EFFORT_LEVELS):
         super().__init__()
+        self.efforts = tuple(efforts)
         self.proc = proc
         self.render_buckets = render_buckets
         self.draw_buckets = draw_buckets
@@ -406,7 +414,7 @@ class SyncedModalityStream(IterableDataset):
 
             # Rank-specific RNG picks independent bucket, item, crop, and effort level
             rk_rng = np.random.RandomState((self.seed * 1_000_003 + ms * 31 + self.rank * 9973) & 0x7FFFFFFF)
-            effort = float(EFFORT_LEVELS[rk_rng.randint(len(EFFORT_LEVELS))])
+            effort = float(self.efforts[rk_rng.randint(len(self.efforts))])
             if use_draw:
                 bi = int(rk_rng.choice(len(self.draw_buckets), p=self.d_probs))
                 pool = self.draw_buckets[bi][1]
@@ -469,7 +477,7 @@ def compute_masked_ce(model, batch: dict, device: torch.device):
 
 @torch.no_grad()
 def evaluate_val(model, proc, val_items: list[dict], drawing_side: int, max_seq_tokens: int,
-                 device: torch.device, rank: int, world_size: int) -> dict:
+                 device: torch.device, rank: int, world_size: int, effort: float = 0.65) -> dict:
     was_training = model.training
     model.eval()
     tot_loss, think_loss, code_loss, count = 0.0, 0.0, 0.0, 0
@@ -478,7 +486,7 @@ def evaluate_val(model, proc, val_items: list[dict], drawing_side: int, max_seq_
 
     for i in range(rank, len(val_items), world_size):
         it = val_items[i]
-        enc = encode_item(proc, it, drawing_side, crop_p=1.0, effort=0.65,
+        enc = encode_item(proc, it, drawing_side, crop_p=1.0, effort=effort,
                           deterministic=True, max_seq_tokens=max_seq_tokens)
         loss, tl, cl, _, _ = compute_masked_ce(model, enc, device)
         tot_loss += float(loss.item())
@@ -711,6 +719,15 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max_minutes", type=float, default=96.0,
                     help="Wall-clock cap (from script start) reserving time for final val + atomic 19.5 GB save.")
+    ap.add_argument("--opt4plus", type=int, default=0,
+                    help="1 = Option 4+: grouped_mm MoE + r=lora_rank ExpertLoRA on all experts + routers + vision merger "
+                         "+ attn, saved by merging and re-quantizing to native NVFP4/MXFP8")
+    ap.add_argument("--lora_rank", type=int, default=32)
+    ap.add_argument("--lora_alpha", type=float, default=32.0)
+    ap.add_argument("--lora_lr", type=float, default=1e-4)
+    ap.add_argument("--clean_draw", type=int, default=0, help="1 = drop `.sketch()` / long drawing programs")
+    ap.add_argument("--max_draw_chars", type=int, default=2800)
+    ap.add_argument("--draw_weights", default="", help="e.g. sheet=0.2,gen=0.45,real=0.35,recode=0")
     ap.add_argument("--dry_cpu_test", action="store_true")
     a = ap.parse_args()
 
@@ -726,7 +743,10 @@ def main():
 
     if world_size > 1:
         torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend="nccl", device_id=torch.device(f"cuda:{local_rank}"))
+        import datetime
+        # long timeout: ranks 1..N idle at a barrier while rank 0 merges, re-quantizes and uploads 19.5 GB
+        dist.init_process_group(backend="nccl", device_id=torch.device(f"cuda:{local_rank}"),
+                                timeout=datetime.timedelta(minutes=60))
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
 
     torch.manual_seed(a.seed + rank)
@@ -767,6 +787,8 @@ def main():
     cfg = AutoConfig.from_pretrained(base_local)
     if hasattr(cfg, "quantization_config"):
         delattr(cfg, "quantization_config")
+    if a.opt4plus:
+        cfg.text_config._experts_implementation = "grouped_mm"
 
     model = Inkling2LoopForConditionalGeneration.from_pretrained(
         base_local,
@@ -777,26 +799,36 @@ def main():
     if device.type != "cuda":
         model.to(device)
 
-    # Keep MoE router weights in exact fp32 as required by Inkling2LoopTopKRouter.forward
-    for mod in model.modules():
-        if isinstance(mod, Inkling2LoopTopKRouter):
-            mod.weight.data = mod.weight.data.float()
-            mod.e_score_correction_bias = mod.e_score_correction_bias.float()
+    groups: dict[str, list[torch.nn.Parameter]] = {}
+    if a.opt4plus:
+        from scripts.gate_caveling_opt4plus import configure_opt4plus_trainable
+        model.config.text_config._experts_implementation = "grouped_mm"
+        groups = configure_opt4plus_trainable(model, lora_rank=a.lora_rank, lora_alpha=a.lora_alpha)
+        # identical, deterministic ordering on every rank for the flat all-reduce
+        trainable_params = [p for k in ("attn", "router", "merger", "expert_lora") for p in groups[k]]
+        if len(groups["attn"]) != 7 * int(cfg.text_config.num_hidden_layers) or not groups["expert_lora"]:
+            raise RuntimeError(f"Option 4+ setup failed: { {k: len(v) for k, v in groups.items()} }")
+    else:
+        # Keep MoE router weights in exact fp32 as required by Inkling2LoopTopKRouter.forward
+        for mod in model.modules():
+            if isinstance(mod, Inkling2LoopTopKRouter):
+                mod.weight.data = mod.weight.data.float()
+                mod.e_score_correction_bias = mod.e_score_correction_bias.float()
 
-    # Freeze everything except the 168 LLM self_attn linear projections, promoted to FP32 master weights
-    attn_suffixes = tuple(pt_suf for pt_suf, _ in ATTN_PAIRINGS)
-    trainable_params: list[torch.nn.Parameter] = []
-    for name, p in model.named_parameters():
-        if name.startswith("model.language_model.layers.") and name.endswith(attn_suffixes):
-            p.data = p.data.float()
-            p.requires_grad_(True)
-            trainable_params.append(p)
-        else:
-            p.requires_grad_(False)
+        # Freeze everything except the 168 LLM self_attn linear projections, promoted to FP32 master weights
+        attn_suffixes = tuple(pt_suf for pt_suf, _ in ATTN_PAIRINGS)
+        trainable_params = []
+        for name, p in model.named_parameters():
+            if name.startswith("model.language_model.layers.") and name.endswith(attn_suffixes):
+                p.data = p.data.float()
+                p.requires_grad_(True)
+                trainable_params.append(p)
+            else:
+                p.requires_grad_(False)
 
-    expected_tensors = 7 * int(cfg.text_config.num_hidden_layers)
-    if len(trainable_params) != expected_tensors:
-        raise RuntimeError(f"Expected {expected_tensors} trainable attention tensors, got {len(trainable_params)}!")
+        expected_tensors = 7 * int(cfg.text_config.num_hidden_layers)
+        if len(trainable_params) != expected_tensors:
+            raise RuntimeError(f"Expected {expected_tensors} trainable attention tensors, got {len(trainable_params)}!")
     n_trainable = sum(p.numel() for p in trainable_params)
 
     model.config.use_cache = False
@@ -813,23 +845,30 @@ def main():
             flush=True,
         )
 
-    opt = torch.optim.AdamW(
-        trainable_params,
-        lr=a.lr,
-        betas=(0.9, 0.95),
-        weight_decay=a.wd,
-        fused=(device.type == "cuda"),
-    )
+    if a.opt4plus:
+        param_groups = [
+            {"params": groups["attn"] + groups["router"] + groups["merger"], "lr": a.lr, "weight_decay": a.wd,
+             "base_lr": a.lr},
+            {"params": groups["expert_lora"], "lr": a.lora_lr, "weight_decay": 0.0, "base_lr": a.lora_lr},
+        ]
+        if is_rank0:
+            print(f"[opt4plus] groups: { {k: sum(p.numel() for p in v) for k, v in groups.items()} }", flush=True)
+    else:
+        param_groups = [{"params": trainable_params, "lr": a.lr, "weight_decay": a.wd, "base_lr": a.lr}]
+    opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), fused=(device.type == "cuda"))
+    val_effort = 0.45 if a.opt4plus else 0.65
+    best = {"val": float("inf"), "step": -1, "state": None}
 
     effective_steps = [a.steps]
 
     def lr_at(step_idx: int) -> float:
+        """Schedule factor in (0, 1]; each param group scales its own `base_lr`."""
         tot = max(effective_steps[0], a.warmup + 1)
         if step_idx < a.warmup:
-            return a.lr * (step_idx + 1) / max(a.warmup, 1)
+            return (step_idx + 1) / max(a.warmup, 1)
         prog = min(1.0, (step_idx - a.warmup) / max(1, tot - a.warmup))
         cos = 0.5 * (1.0 + math.cos(math.pi * prog))
-        return a.lr * (a.min_lr_ratio + (1.0 - a.min_lr_ratio) * cos)
+        return a.min_lr_ratio + (1.0 - a.min_lr_ratio) * cos
 
     total_microsteps = (a.steps + 5) * a.accum
     stream = SyncedModalityStream(
@@ -843,6 +882,7 @@ def main():
         max_seq_tokens=a.max_seq_tokens,
         rank=rank,
         seed=a.seed,
+        efforts=OPT4P_EFFORT_LEVELS if a.opt4plus else EFFORT_LEVELS,
     )
     loader = DataLoader(
         stream,
@@ -856,7 +896,7 @@ def main():
     log_f = open(os.path.join(out_run, "log.jsonl"), "a") if is_rank0 else None
 
     # Step 0 baseline validation NLL before any weight update
-    val0 = evaluate_val(model, proc, val_items, a.drawing_side, a.max_seq_tokens, device, rank, world_size)
+    val0 = evaluate_val(model, proc, val_items, a.drawing_side, a.max_seq_tokens, device, rank, world_size, val_effort)
     if is_rank0:
         rec0 = {"step": 0, **val0, "elapsed_min": round((time.time() - t_job_start) / 60.0, 2)}
         print(f"[val] step 0: {json.dumps(rec0)}", flush=True)
@@ -872,9 +912,10 @@ def main():
 
     for step in range(1, a.steps + 1):
         t_step = time.time()
-        cur_lr = lr_at(step - 1)
+        fac = lr_at(step - 1)
         for pg in opt.param_groups:
-            pg["lr"] = cur_lr
+            pg["lr"] = pg["base_lr"] * fac
+        cur_lr = a.lr * fac
         opt.zero_grad(set_to_none=True)
 
         step_loss, step_tl, step_cl, step_seq = 0.0, 0.0, 0.0, 0
@@ -888,12 +929,23 @@ def main():
             step_seq += seq_l
 
         # Coalesced flat gradient synchronization across ranks (avoids DDP reentrant loop issues!)
+        # Bucketed (~256 MB) so the 1.47B-param Option 4+ gradients never need a second full-size flat copy.
         if world_size > 1:
-            grads = [p.grad for p in trainable_params if p.grad is not None]
-            flat = torch._utils._flatten_dense_tensors(grads)
-            dist.all_reduce(flat, op=dist.ReduceOp.AVG)
-            for g, uf in zip(grads, torch._utils._unflatten_dense_tensors(flat, grads)):
-                g.copy_(uf)
+            grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in trainable_params]
+            for p, g in zip(trainable_params, grads):
+                p.grad = g
+            bucket, nb = [], 0
+            for g in grads + [None]:
+                if g is not None:
+                    bucket.append(g)
+                    nb += g.numel()
+                if bucket and (g is None or nb >= 64 * 1024 * 1024):
+                    flat = torch._utils._flatten_dense_tensors(bucket)
+                    dist.all_reduce(flat, op=dist.ReduceOp.AVG)
+                    for gb, uf in zip(bucket, torch._utils._unflatten_dense_tensors(flat, bucket)):
+                        gb.copy_(uf)
+                    del flat
+                    bucket, nb = [], 0
 
         gnorm = float(torch.nn.utils.clip_grad_norm_(trainable_params, a.grad_clip).item())
         opt.step()
@@ -963,7 +1015,11 @@ def main():
             win_loss, win_think, win_code, win_toks, win_n = 0.0, 0.0, 0.0, 0, 0
 
         if a.eval_every > 0 and step % a.eval_every == 0 and step < effective_steps[0]:
-            vr = evaluate_val(model, proc, val_items, a.drawing_side, a.max_seq_tokens, device, rank, world_size)
+            vr = evaluate_val(model, proc, val_items, a.drawing_side, a.max_seq_tokens, device, rank, world_size, val_effort)
+            if a.opt4plus and is_rank0 and vr["val_code_loss"] < best["val"]:
+                # CPU fp32 snapshot of the trainable state (~5.9 GB RAM) instead of extra 19.5 GB checkpoints
+                best.update(val=vr["val_code_loss"], step=step,
+                            state=[p.detach().to("cpu", copy=True) for p in trainable_params])
             if is_rank0:
                 vrec = {"step": step, **vr, "elapsed_min": round((time.time() - t_job_start) / 60.0, 2)}
                 print(f"[val] step {step}: {json.dumps(vrec)}", flush=True)
@@ -982,7 +1038,7 @@ def main():
             break
 
     # Final validation check
-    v_fin = evaluate_val(model, proc, val_items, a.drawing_side, a.max_seq_tokens, device, rank, world_size)
+    v_fin = evaluate_val(model, proc, val_items, a.drawing_side, a.max_seq_tokens, device, rank, world_size, val_effort)
     if is_rank0:
         vrec = {"step": final_step, "final": True, **v_fin, "elapsed_min": round((time.time() - t_job_start) / 60.0, 2)}
         print(f"[val] FINAL step {final_step}: {json.dumps(vrec)}", flush=True)
@@ -993,7 +1049,37 @@ def main():
     if world_size > 1:
         dist.barrier()
 
-    if is_rank0:
+    if is_rank0 and a.opt4plus:
+        import gc
+        from scripts.gate_caveling_opt4plus import repack_caveling_opt4plus
+        out_model = os.path.join(out_run, "model")
+        used_step = final_step
+        if best["state"] is not None and best["val"] < v_fin["val_code_loss"]:
+            with torch.no_grad():
+                for p, b in zip(trainable_params, best["state"]):
+                    p.copy_(b.to(p.device))
+            used_step = best["step"]
+        print(f"[save] Option 4+ weights from step {used_step} (final val_code={v_fin['val_code_loss']}, "
+              f"best={best['val']}@{best['step']}) -> merge + NVFP4/MXFP8 repack -> {out_model}", flush=True)
+        best["state"] = None
+        opt.zero_grad(set_to_none=True)
+        del opt
+        for p in model.parameters():
+            p.grad = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        t_sv = time.time()
+        save_info = repack_caveling_opt4plus(base_local, model, out_model, quant_device=device)
+        for fn in os.listdir(out_model):
+            if ".tmp" in fn:
+                os.remove(os.path.join(out_model, fn))
+        save_info.update(total_save_s=round(time.time() - t_sv, 1), final_step=final_step, used_step=used_step,
+                         best_val_code=best["val"], val_step0=val0, val_final=v_fin)
+        with open(os.path.join(out_run, "save_summary.json"), "w") as f:
+            json.dump(save_info, f, indent=2)
+        print(f"[save] DONE in {save_info['total_save_s']}s: {json.dumps(save_info)}", flush=True)
+        log_f.close()
+    elif is_rank0:
         out_model = os.path.join(out_run, "model")
         print(f"[save] patching 168 BF16 attention tensors into native NVFP4/MXFP8 checkpoint -> {out_model}", flush=True)
         t_sv = time.time()

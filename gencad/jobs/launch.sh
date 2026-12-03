@@ -39,7 +39,7 @@ case "$STAGE" in
   selfsample)   DF=a100-large;  DT=4h ;;
   mistral)      DF=h200x8;      DT=3h ;;
   caveling)     DF=rtx-pro-6000; DT=3h ;;
-  cavelingsft)  DF=rtx-pro-6000x4; DT=2h ;;
+  cavelingsft)  DF=rtx-pro-6000x4; DT=150m ;;
   cavelinggate) DF=rtx-pro-6000; DT=1h ;;
   richiou)      DF=cpu-xl;      DT=4h ;;
   draweval)     DF=a100-large;  DT=2h ;;

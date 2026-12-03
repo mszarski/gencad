@@ -495,6 +495,11 @@ def _score_single_draw_repair(args):
     return {"final_code": final_code, "final_valid": f_sh is not None, "used_repair": used_repair, "gt_iou": gt_iou_val}
 
 
+# Reasoning-effort per stage; defaults reproduce the zero-shot / v1 evaluations, `--effort` overrides them
+# (models trained at effort 0.25-0.55 should be scored near 0.45 so wild sheets stay under the 8k-token cap).
+EFF = {"real_g": 0.7, "real_s": 0.6, "draw_g": 0.75, "draw_s": 0.65}
+
+
 def run_real_suite(model: str, real_dir: str, n_real: int, out_dir: str) -> dict:
     import pandas as pd
     from pebble import ProcessPool
@@ -527,9 +532,9 @@ def run_real_suite(model: str, real_dir: str, n_real: int, out_dir: str) -> dict
         grid_bytes.append(_img_bytes(compose_views(ims, grid_side=896)))
 
     print(f"[real] running Turn 0 greedy + 3 samples on {len(uids)} stratified Fusion 360 test parts", flush=True)
-    tasks_g = [{"images": [gb], "prompt": REAL_PROMPT, "effort": 0.7, "n": 1, "temp": 0.0, "max_tokens": 8192}
+    tasks_g = [{"images": [gb], "prompt": REAL_PROMPT, "effort": EFF["real_g"], "n": 1, "temp": 0.0, "max_tokens": 8192}
                for gb in grid_bytes]
-    tasks_s = [{"images": [gb], "prompt": REAL_PROMPT, "effort": 0.6, "n": 3, "temp": 0.9, "max_tokens": 8192}
+    tasks_s = [{"images": [gb], "prompt": REAL_PROMPT, "effort": EFF["real_s"], "n": 3, "temp": 0.9, "max_tokens": 8192}
                for gb in grid_bytes]
     outs_all = call_vllm_subprocess(model, tasks_g + tasks_s)
     outs_g, outs_s = outs_all[:len(uids)], outs_all[len(uids):]
@@ -577,7 +582,7 @@ def run_real_suite(model: str, real_dir: str, n_real: int, out_dir: str) -> dict
                     "chamfers/fillets, and orientation) and return an improved executable CadQuery program assigning `r`."
                 )
                 repair_tasks.append({"images": [grid_bytes[i], p["preview_png"]], "prompt": rp,
-                                     "effort": 0.7, "n": 1, "temp": 0.2, "max_tokens": 8192})
+                                     "effort": EFF["real_g"], "n": 1, "temp": 0.2, "max_tokens": 8192})
             else:
                 rp = (
                     f"{REAL_PROMPT}\n\nYour previous attempt failed to build:\n"
@@ -585,7 +590,7 @@ def run_real_suite(model: str, real_dir: str, n_real: int, out_dir: str) -> dict
                     "Fix the bug and return a clean working CadQuery program in one ```python block."
                 )
                 repair_tasks.append({"images": [grid_bytes[i]], "prompt": rp,
-                                     "effort": 0.7, "n": 1, "temp": 0.2, "max_tokens": 8192})
+                                     "effort": EFF["real_g"], "n": 1, "temp": 0.2, "max_tokens": 8192})
 
     print(f"[real] running Turn 1 guarded repair on {len(repair_tasks)}/{len(uids)} parts", flush=True)
     rep_outs = call_vllm_subprocess(model, repair_tasks) if repair_tasks else []
@@ -700,9 +705,9 @@ def run_draw_suite(model: str, draw_dir: str, n_draw: int, cgb_dir: str | None, 
     img_bytes = [_img_bytes(load_drawing(p, side=side, crop=True)) for _, p, _, _ in items]
     print(f"[draw] running Turn 0 + 3 samples on {len(items)} sheets ({len(sub_D)} draw5_val + {len(items) - len(sub_D)} CGB49)",
           flush=True)
-    tasks_g = [{"images": [ib], "prompt": DRAW_PROMPT, "effort": 0.75, "n": 1, "temp": 0.1, "max_tokens": 8192}
+    tasks_g = [{"images": [ib], "prompt": DRAW_PROMPT, "effort": EFF["draw_g"], "n": 1, "temp": 0.1, "max_tokens": 8192}
                for ib in img_bytes]
-    tasks_s = [{"images": [ib], "prompt": DRAW_PROMPT, "effort": 0.65, "n": 3, "temp": 0.9, "max_tokens": 8192}
+    tasks_s = [{"images": [ib], "prompt": DRAW_PROMPT, "effort": EFF["draw_s"], "n": 3, "temp": 0.9, "max_tokens": 8192}
                for ib in img_bytes]
     outs_all = call_vllm_subprocess(model, tasks_g + tasks_s)
     outs_g, outs_s = outs_all[:len(items)], outs_all[len(items):]
@@ -736,7 +741,7 @@ def run_draw_suite(model: str, draw_dir: str, n_draw: int, cgb_dir: str | None, 
                 "```python CadQuery program starting with `# read: ...`."
             )
             rep_tasks.append({"images": [img_bytes[i]], "prompt": rp,
-                              "effort": 0.75, "n": 1, "temp": 0.2, "max_tokens": 8192})
+                              "effort": EFF["draw_g"], "n": 1, "temp": 0.2, "max_tokens": 8192})
 
     print(f"[draw] running Turn 1 guarded repair on {len(rep_tasks)}/{len(items)} sheets", flush=True)
     rep_outs = call_vllm_subprocess(model, rep_tasks) if rep_tasks else []
@@ -960,6 +965,8 @@ def main():
     ap.add_argument("--n_draw", type=int, default=100)
     ap.add_argument("--cgb_dir", default="data/cgb_gen49")
     ap.add_argument("--probe_ft", action="store_true")
+    ap.add_argument("--effort", type=float, default=None, help="greedy + repair reasoning effort (all suites)")
+    ap.add_argument("--sample_effort", type=float, default=None, help="Bo4 sampling reasoning effort (all suites)")
     ap.add_argument("--out_dir", required=False, default="results/caveling_test")
     a = ap.parse_args()
 
@@ -970,8 +977,12 @@ def main():
         _ft_probe_worker(a._ft_worker[0], a._ft_worker[1])
         return
 
+    if a.effort is not None:
+        EFF["real_g"] = EFF["draw_g"] = a.effort
+    if a.sample_effort is not None:
+        EFF["real_s"] = EFF["draw_s"] = a.sample_effort
     os.makedirs(a.out_dir, exist_ok=True)
-    report = {"model": a.model, "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    report = {"model": a.model, "effort": dict(EFF), "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
     if a.n_real > 0 and os.path.isdir(a.real_dir):
         report["real"] = run_real_suite(a.model, a.real_dir, a.n_real, a.out_dir)

@@ -326,8 +326,8 @@ case "$STAGE" in
     export HF_XET_HIGH_PERFORMANCE=1
     python scripts/caveling_eval.py --model "$MODEL_ARG" --out_dir "results/$RUN" "$@" ;;
 
-  cavelingsft) # multimodal SFT of caveling-2-mini updating 168 BF16 attn projections -> native 19.5 GB NVFP4/MXFP8 model
-    pip install -q -U "brotli>=1.2" "transformers>=5.24.0" accelerate safetensors "huggingface_hub>=0.34"
+  cavelingsft) # multimodal SFT of caveling-2-mini -> native 19.5 GB NVFP4/MXFP8 model (v1: 168 attn; --opt4plus 1: + experts)
+    pip install -q -U "brotli>=1.2" "transformers>=5.24.0" accelerate safetensors kernels "huggingface_hub>=0.34"
     mkdir -p data/rich
     t0=$(date +%s)
     tar -xf /work/data/claude_teacher.tar -C data &
@@ -342,7 +342,7 @@ case "$STAGE" in
       [[ -f "/work/data/$d.tar" ]] && tar -xf "/work/data/$d.tar" -C data &
     done
     wait
-    echo "[data] unpacked all cavelingsft shards in $(($(date +%s) - t0))s"
+    echo "[data] unpacked all cavelingsft shards in $(($(date +%s) - t0))s: $(ls data | tr '\n' ' ')"
     export HF_XET_HIGH_PERFORMANCE=1
     export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     NGPU=$(nvidia-smi -L 2>/dev/null | wc -l || echo 1)
