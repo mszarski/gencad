@@ -327,7 +327,11 @@ case "$STAGE" in
     python scripts/caveling_eval.py --model "$MODEL_ARG" --out_dir "results/$RUN" "$@" ;;
 
   cavelingsft) # multimodal SFT of caveling-2-mini -> native 19.5 GB NVFP4/MXFP8 model (v1: 168 attn; --opt4plus 1: + experts)
+    # vLLM nightly brings the newer torch for which the Hub `kernels` CUDA causal_conv1d exists (torch 2.8 falls back
+    # to the slow reference path: 17.6 vs ~11 s/step)
+    VLLM_NIGHTLY=1 need_vllm
     pip install -q -U "brotli>=1.2" "transformers>=5.24.0" accelerate safetensors kernels "huggingface_hub>=0.34"
+    python -c "import torch, transformers; print('[env] torch', torch.__version__, 'transformers', transformers.__version__)"
     mkdir -p data/rich
     t0=$(date +%s)
     tar -xf /work/data/claude_teacher.tar -C data &
