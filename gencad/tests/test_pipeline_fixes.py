@@ -326,4 +326,43 @@ def test_encode_batch_mask_readout():
     assert proc.tokenizer.decode(unmasked0) == t_draw + "\x03"
 
 
+def test_caveling_opt4plus_nvfp4_mxfp8_roundtrip():
+    """Verify closed-form NVFP4 & MXFP8 expert quantizers + deinterleave_gate_up match transformers Inkling2LoopDequantizeExperts."""
+    import torch
+    from transformers.core_model_loading import Inkling2LoopDequantizeExperts, Interleave
+    from scripts.gate_caveling_opt4plus import (
+        deinterleave_gate_up,
+        quantize_mxfp8_experts,
+        quantize_nvfp4_experts,
+    )
 
+    torch.manual_seed(42)
+    deq = Inkling2LoopDequantizeExperts()
+    inter = Interleave(dim=1)
+    denom = torch.tensor([2688.0], dtype=torch.float32)
+
+    # 1. Interleave / deinterleave exact inverse
+    gu = torch.randn(4, 64, 64, dtype=torch.float32)
+    w13 = deinterleave_gate_up(gu)
+    gu_rec = inter.convert({"w13": w13}, ["w13"], ["gate_up_proj"])["gate_up_proj"]
+    assert torch.equal(gu, gu_rec)
+
+    # 2. NVFP4 round-trip + idempotence
+    pw, ps, pa, pd_ = quantize_nvfp4_experts(w13, denom, chunk_experts=2)
+    src = ["w", "s", "a", "d"]
+    w13_deq = deq.convert({"w": pw, "s": ps, "a": pa, "d": pd_}, src, ["out"])["out"].float()
+    cos_nv = torch.nn.functional.cosine_similarity(w13.flatten(), w13_deq.flatten(), dim=0).item()
+    assert cos_nv > 0.99
+    pw2, ps2, pa2, pd2 = quantize_nvfp4_experts(w13_deq, denom, chunk_experts=2)
+    w13_deq2 = deq.convert({"w": pw2, "s": ps2, "a": pa2, "d": pd2}, src, ["out"])["out"].float()
+    assert torch.nn.functional.cosine_similarity(w13_deq.flatten(), w13_deq2.flatten(), dim=0).item() > 0.9999
+    assert (w13_deq - w13_deq2).abs().max().item() <= 0.03125  # <= 2 bf16 ULPs from deq output cast
+
+    # 3. MXFP8 round-trip + idempotence
+    qm, sm = quantize_mxfp8_experts(w13, chunk_experts=2)
+    w13_mx = deq.convert({"w": qm, "s": sm}, ["w", "s", "a", "d"], ["out"])["out"].float()
+    cos_mx = torch.nn.functional.cosine_similarity(w13.flatten(), w13_mx.flatten(), dim=0).item()
+    assert cos_mx > 0.999
+    qm2, sm2 = quantize_mxfp8_experts(w13_mx, chunk_experts=2)
+    w13_mx2 = deq.convert({"w": qm2, "s": sm2}, ["w", "s", "a", "d"], ["out"])["out"].float()
+    assert torch.equal(w13_mx, w13_mx2)

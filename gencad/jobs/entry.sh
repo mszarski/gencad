@@ -354,6 +354,25 @@ case "$STAGE" in
           ${INIT:+--model "$INIT"} ${STEPS:+--steps "$STEPS"} ${LR:+--lr "$LR"} "$@"
     fi ;;
 
+  cavelinggate) # Option 4+ engineering gate: grouped_mm + ExpertLoRA speedup, data-free NVFP4/MXFP8 repack, vLLM reload_weights
+    need_cq
+    VLLM_NIGHTLY=1 need_vllm
+    pip install -q -U "brotli>=1.2" "transformers>=5.24.0" accelerate safetensors kernels "huggingface_hub>=0.34"
+    mkdir -p data/rich
+    t0=$(date +%s)
+    tar -xf /work/data/claude_teacher.tar -C data &
+    for t in /work/data/rich/real_train_*.tar; do tar -xf "$t" -C data/rich & done
+    tar -xf /work/data/rich/train_0.tar -C data/rich &
+    for d in draw5_real draw5_gen_a draw5_sheet cgb_gen49; do
+      [[ -f "/work/data/$d.tar" ]] && tar -xf "/work/data/$d.tar" -C data &
+    done
+    tar -xf /work/data/rich/test_real.tar -C data/rich &
+    wait
+    echo "[data] unpacked cavelinggate shards in $(($(date +%s) - t0))s"
+    export HF_XET_HIGH_PERFORMANCE=1
+    export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    python scripts/gate_caveling_opt4plus.py --model "${INIT:-caveman-so/caveling-2-mini}" --out_dir "results/$RUN" "$@" ;;
+
   blendeval)  # blend INIT with its base model at ALPHAS (scripts/blend_weights.py), then reading probe + drawing eval
     need_cq     # DRAW / DRAWDIR: held-out drawings; BLEND_PARTS: optional tensor-name filter (e.g. "visual")
     need_vllm

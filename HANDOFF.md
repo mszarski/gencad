@@ -118,6 +118,28 @@ audited all 49 public CADGenBench generation tasks (`results/cgb49_v1/`), and up
     `.sketch().arc()` style overfitting out-of-distribution sheets. Verdict: `472` SFT steps prove lossless `19.5 GB` `NVFP4`
     training works and doubles greedy accuracy/validity, but replacing Qwen completely requires longer non-`recode`-skewed SFT +
     iterative batch-vLLM RFT/GRPO (`~$60-$100`), OR using Caveling as a scale/dimension oracle alongside Qwen.
+- **`caveling-2-mini` Option 4+ Engineering Gate (`gencad/scripts/gate_caveling_opt4plus.py`, stage `cavelinggate`,
+  `results/caveling_gate_opt4p2/gate_report.json`, 2026-12-03, $3.63 across 4 `1x rtx-pro-6000` passes within $4-$6 gate
+  budget; cumulative session spend **$65.13**):** verified all three pillars needed to train all `3,072` MoE experts + routers +
+  vision merger while keeping the fast `19.53 GB` local `NVFP4`/`MXFP8` checkpoint:
+  1. **Gate 1 (Speed & VRAM — PASSED):** switching `_experts_implementation` from `"eager"` (`6,144` CPU-sync Python loops/step)
+     to `"grouped_mm"` + Hub CUDA `causal_conv1d` (`kernels`) sped up `50/50` drawing+render steps **`5.45x`** (`36.82s -> 6.75s`).
+     Adding 3D batched `r=32 ExpertLoRA` across all `3,072` routed experts + `24` MoE routers + `2` `vision_merger` + `168`
+     `self_attn` matrices (**`1,471,430,656` trainable params**, `2.3x` `v1`) ran at **`10.68 s/step` (`3.45x` faster than `v1`**,
+     `76.81 GiB / 97.9 GiB` peak VRAM).
+  2. **Gate 2 (Data-Free `NVFP4`/`MXFP8` Re-Pack Fidelity — PASSED):** `40` clean parametric steps (`160` examples, `0 %`
+     `CAD-Recode`) cut held-out `val_loss` **`1.3821 -> 0.3749`** (`val_code_loss` **`0.9381 -> 0.4369`**, `-53 %`). Merging
+     `ExpertLoRA` in 16-expert slices (`gpu_alloc = 53.48 GiB`) and re-packing all `20` `NVFP4` + `4` `MXFP8` layers (`176`
+     expert + `194` `BF16` tensors) into exact `19,526,019,168`-byte (`19.53 GB`) safetensors took **`24.99s` total** (`16.59s`
+     GPU quantize + `6.69s` `/dev/shm` write), with **`post_quant val_code_loss = 0.4487` (`+0.0118` drift**, retaining **`97.6 %`**
+     of the training gain).
+  3. **Gate 3 (Live `vLLM` Serving & 2 Critical RL Gotchas Caught — PASSED WITH GUARDRAILS):** `vLLM` (`0.35.0rc1`) loads the
+     re-packed `19.53 GB` Option 4+ checkpoint in **`18.19 GiB` VRAM** (`3.05s` weight load from `/dev/shm`, `173-201s` full
+     CUDA-graph init, `1,078 tok/s`) and generates clean parametric `<|content_thinking|>` + CadQuery, **but** caught two hard
+     `vLLM` gotchas before any big spend: (a) `llm.collective_rpc("reload_weights")` silently fails `Inkling2MoE` (`layerwise.py:284`)
+     and corrupts MoE weights in-place -> Option 4+ RL must use **chunked outer-loop `vLLM` subprocesses** (`~50-100` grad steps
+     per worker respawn, not in-place `reload_weights`), and (b) `enforce_eager=True` deadlocks `breakable_cudagraph` on
+     `Inkling2Loop` -> always keep default CUDA graphs (`enforce_eager=False`) and unset `PYTORCH_CUDA_ALLOC_CONF` in `vLLM` workers.
 
 ---
 

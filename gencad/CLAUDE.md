@@ -1162,6 +1162,30 @@ detail < 0.8. Use detail alongside own IoU from now on; RL reward planned as 0.6
     drawing weight pushed freeform `.sketch().arc()` coordinate lists over clean parametric solids (`#119`, `#140`). Next if
     continuing Caveling: cap inference `effort<=0.5` on wild sheets, drop `recode` drawing share in favour of parametric
     `claude_teacher`/procedural targets, and run iterative batch-vLLM RFT/GRPO (`IoU` + `spec`/`hlr` reward).
+- **`caveling-2-mini` Option 4+ engineering gate (`scripts/gate_caveling_opt4plus.py`, stage `cavelinggate`, jobs
+  `6b11386b219d723235d65930` $0.85, `6b113f29219d723235d671c2` $0.96, `6b114517cffacbec9ab41557` $0.87,
+  `6b1149d8cffacbec9ab42235` $0.95 = $3.63 within $4-$6 budget; `results/caveling_gate_opt4p2/gate_report.json`):**
+  - **Gate 1 (`grouped_mm` + 3D `ExpertLoRA` speed & VRAM on `1x rtx-pro-6000`, `accum=4` 50/50 2560 px draw + 896 px render):**
+    | config (`1x RTX PRO 6000`, 97.9 GiB) | trainable params | median `s/step` | speedup vs `v1` | peak VRAM |
+    |---|---:|---:|---:|---:|
+    | `v1_eager_attn` (`eager` MoE, 168 `self_attn`) | `645,414,912` | `36.824 s` | `1.00x` | `73.4 GiB` |
+    | `grouped_mm_attn` (`_experts_implementation="grouped_mm"` + `kernels` `causal_conv1d`) | `645,414,912` | **`6.752 s`** | **`5.45x`** | `73.5 GiB` |
+    | **`opt4plus_lora_r32`** (`grouped_mm` + `r=32 ExpertLoRA` on all 3,072 experts + 24 routers + 2 `vision_merger` + 168 `attn`) | **`1,471,430,656`** | **`10.680 s`** | **`3.45x`** | **`76.81 GiB`** |
+  - **Gate 2 (40-step clean parametric mini-SFT + data-free closed-form `NVFP4`/`MXFP8` re-pack):** `caveling-2-mini` uses dynamic
+    per-token activation quantization (`amax_type: per_token`), so closed-form `[1, 16]` `fouroversix_mae` `NVFP4` (layers `0..19`,
+    `deinterleave_gate_up` inverse of `Interleave(dim=1)`) and `[1, 32]` `ue8m0` `MXFP8` (layers `20..23`) require zero calibration
+    data (`test_caveling_opt4plus_nvfp4_mxfp8_roundtrip` in `tests/test_pipeline_fixes.py`). Over `40` clean parametric steps (`0 %`
+    `CAD-Recode`), held-out `val_loss` (`n=24`) dropped **`1.3821 -> 0.3749`** and `val_code_loss` dropped **`0.9381 -> 0.4369`**.
+    16-expert chunked merge + re-quantization (`gpu_alloc=53.48 GiB` after clearing `.grad` & `opt`) updated `176` expert + `194`
+    `BF16` tensors into exact `19,526,019,168`-byte (`19.53 GB`) safetensors in **`24.99s` total** (`16.59s` GPU quantize + `6.69s`
+    `/dev/shm` write), yielding **`post_quant val_code_loss = 0.4487` (`+0.0118` drift**, `97.6 %` gain retained; `+0.0173` on run 2).
+  - **Gate 3 (`vLLM` serving & two critical RL gotchas caught):** `vLLM 0.35.0rc1` loads the re-packed `19.53 GB` shard in
+    **`18.19-18.24 GiB` VRAM** (`3.05-3.87s` shard load from `/dev/shm`, `173-201s` CUDA-graph engine init, `1,078 tok/s`) and
+    generates clean Option 4+ `<|content_thinking|>` + CadQuery **before** `reload_weights`. However: (1) `llm.collective_rpc("reload_weights")`
+    logs `WARNING [layerwise.py:284] Inkling2MoE: Failed to load weights` across all 24 layers and corrupts MoE outputs in place ->
+    never use `reload_weights` on `Inkling2MoE`; respawn a clean `vLLM` worker subprocess per outer RFT/GRPO round (`~50-100` steps),
+    and (2) `enforce_eager=True` hangs `breakable_cudagraph` on `Inkling2Loop` -> always keep default CUDA graphs (`enforce_eager=False`)
+    and `os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)` inside `vLLM` subprocesses.
 - **Training, baseline & launcher fixes:** `mm/vlm_cad.py` removed `0.72` pixel-cap truncation, added `vllm_mm_kwargs`,
   fixed BPE boundary label masking + `--mask_readout` in `encode_batch`; `train_vlm_grpo.py` fixed dynamic `1/len(keep)` grad scaling,
   filtered non-EOS truncated positive rollouts, cleaned `/tmp/edit_*`, split `dc`/`rich` val valid rates, and promoted
